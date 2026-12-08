@@ -1,0 +1,26 @@
+name: promotion
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] qualifies a same-repository dev push without running its code
+    workflows: [CI]
+    types: [completed]
+    branches: [dev]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  promote:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'dev' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    uses: NDDev-Technocracy-OpenNetwork/nddev-ci/.github/workflows/promote.yml@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+    secrets: inherit # zizmor: ignore[secrets-inherit] the dev-only promotion environment supplies the key
+    with:
+      check-workflow: ci.yml
+    permissions:
+      actions: write
+      contents: read

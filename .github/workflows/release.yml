@@ -1,0 +1,17 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release:
+    uses: NDDev-Technocracy-OpenNetwork/nddev-ci/.github/workflows/release.yml@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+    permissions:
+      actions: read
+      contents: write
+    with:
+      check-workflow: ci.yml
