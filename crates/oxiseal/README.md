@@ -1,6 +1,6 @@
 # oxiseal
 
-Pure-Rust copyright protection primitives: zero-copy stride-explicit pixel views, random-access AES-256-GCM storage containers, Ed25519-signed device-bound offline leases, and versioned multi-resolution grayscale perceptual fingerprints. Built by [NDDev](https://nddev.ai).
+Pure-Rust copyright protection primitives: zero-copy stride-explicit pixel views, random-access AES-256-GCM storage containers, Ed25519-signed device-bound offline leases, versioned multi-resolution grayscale perceptual fingerprints, non-blind forensic investigation, and an optional CLI binary. Built by [NDDev](https://nddev.ai).
 
 Compiles with `#![forbid(unsafe_code)]` across all features.
 
@@ -11,11 +11,13 @@ Compiles with `#![forbid(unsafe_code)]` across all features.
 - `container`: Random-access AES-256-GCM page containers with configurable 4-byte magic, `u16` version, canonical no-whitespace JSON AAD domain, KEK/DEK key wrapping, and HTTP Range page index.
 - `lease` (implies `container`): Ed25519-signed offline lease containers with strict pre-parse signature verification, canonical per-page AAD binding, caller-extensible metadata, and sleep-inclusive monotonic expiry evaluation.
 - `fingerprint`: Deterministic Rec.709 grayscale `128x128` + `512x512` (and optional `32x32` fast prefilter) perceptual pixel fingerprints with zero-copy NCC and cosine similarity scoring.
+- `investigate` (implies `fingerprint`, `oximatch`): Versioned display-transform inverse suite (`Original`, `HuePreservingNightInverse` in OKLab, `RgbInvert`, `SepiaPaperNormalize`, `ContrastStretch`) and fail-closed non-blind `InvestigationPipeline` with the `PayloadExtractor` trait seam.
+- `cli` (implies `container`, `lease`, `fingerprint`, `investigate`, `oxibch`, `clap`, `tracing`, `image`): Optional `oxiseal` CLI exposing `bch`, `container`, `lease`, `fingerprint`, `align`, and `vectors` subcommands.
 
 ## License and attribution
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-When using or redistributing this crate, credit NDDev and link to
+When using or redistributing this software, credit NDDev and link to
 [https://github.com/NDDev-Technocracy-OpenNetwork/oxiseal](https://github.com/NDDev-Technocracy-OpenNetwork/oxiseal)
 and [https://nddev.ai](https://nddev.ai).

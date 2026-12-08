@@ -1,9 +1,10 @@
 # oxiseal working guide
 
-This workspace ships two Apache-2.0 crates with `#![forbid(unsafe_code)]`:
+This workspace ships three Apache-2.0 crates with `#![forbid(unsafe_code)]`:
 
 - `crates/oxibch`: pure-Rust `GF(2^7)` binary BCH error-correcting codec and 100-bit BCH-5 watermark envelope.
-- `crates/oxiseal`: stride-explicit pixel views (`pixel`), random-access AES-256-GCM containers (`container`), Ed25519-signed offline leases (`lease`), and versioned multi-resolution grayscale perceptual fingerprints (`fingerprint`).
+- `crates/oximatch`: pure-Rust multi-scale keypoint matching (`FAST-9` + Harris + grid bucketing + rotated 256-bit `rBRIEF`), deterministic seeded RANSAC homography estimation, and bilinear perspective warping.
+- `crates/oxiseal`: stride-explicit pixel views (`pixel`), random-access AES-256-GCM containers (`container`), Ed25519-signed offline leases (`lease`), versioned multi-resolution grayscale perceptual fingerprints (`fingerprint`), non-blind display-transform normalization and forensic investigation (`investigate`), and the optional `oxiseal` CLI binary (`cli`).
 
 ## Commands
 
@@ -24,5 +25,7 @@ Run all commands via `just`:
 - Build page and object AAD from caller-supplied expected context, never from untrusted container headers.
 - Refuse repeated nonces inside a container or lease writer, and release no plaintext on authentication failure.
 - Keep `oxibch` bounded-distance decoding (`t = 5`, `d_min = 11`) fail-closed: guarantee exact recovery for all `0..=5` bit flips and reject any word outside every radius-5 Hamming ball, with non-zero canonical padding bits, residual syndrome errors, or mismatched schema in strict mode. Forensic callers pair sparse random 61-bit IDs with content fingerprinting to prevent false attribution from distance-11 miscorrections.
-- Keep container, lease, and fingerprint profiles generic and caller-configurable with no product-specific defaults.
+- Keep `oximatch` deterministic for a fixed seed, reject degenerate or reflection homographies, and fail closed (`MatchError::InsufficientInliers`) on unrelated or blank images.
+- Keep `oxiseal::investigate` fail-closed: never invoke `PayloadExtractor::extract` unless aligned fingerprint NCC meets `min_content_ncc`.
+- Keep container, lease, fingerprint, and investigation profiles generic and caller-configurable with no product-specific defaults.
 - Preserve Apache-2.0 `LICENSE` and `NOTICE` (including the full MIT notice for Adobe TrustMark BCH parameters) in every publishable crate directory.
