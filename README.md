@@ -1,6 +1,6 @@
 # oxiseal
 
-Pure-Rust copyright protection primitives: random-access encrypted media containers, device-bound offline leases, multi-resolution perceptual pixel fingerprints, optional invisible forensic watermarking with visible margin stamping, and binary BCH error-correcting codes. Built by [NDDev](https://nddev.ai).
+Pure-Rust copyright protection primitives: random-access encrypted media containers, device-bound offline leases, multi-resolution perceptual pixel fingerprints, optional invisible forensic watermarking with visible margin stamping, binary BCH error-correcting codes, multi-scale homography image alignment, and non-blind forensic investigation. Built by [NDDev](https://nddev.ai).
 
 Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]` and strict zero-warning Clippy checks.
 
@@ -8,8 +8,9 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 
 | Crate | Purpose | Key capabilities |
 | ----- | ------- | ---------------- |
-| `oxiseal` | Media encryption, leases, pixel fingerprinting, and watermarking | Zero-copy pixel views, AES-256-GCM random-access containers, Ed25519 offline leases, perceptual grayscale fingerprints, optional TrustMark-P watermarking and UTF-8 margin stamping |
+| `oxiseal` | Media encryption, leases, fingerprinting, watermarking, investigation, and CLI | Zero-copy pixel views, AES-256-GCM random-access containers, Ed25519 offline leases, perceptual grayscale fingerprints, optional TrustMark-P watermarking and UTF-8 margin stamping, involutive OKLab sRGB-luminance night-mode inverse and non-blind investigation pipeline, optional `oxiseal` CLI |
 | `oxibch` | Binary BCH error-correcting codes | `GF(2^7)` (`POLYNOMIAL = 137`) bounded-distance BCH codec (`d_min = 11`, `t = 5`) and 100-bit BCH-5 watermark envelope (61-bit payload + 35-bit parity + 4-bit schema) |
+| `oximatch` | Pure-Rust geometric image alignment | Multi-scale Gaussian pyramid, grid-bucketed FAST + Harris corners, 256-bit rotated rBRIEF descriptors, mutual Lowe matching, normalized DLT + adaptive MSAC/RANSAC + Levenberg-Marquardt homography, bilinear perspective warp |
 
 ## Feature flags (`oxiseal`)
 
@@ -20,6 +21,8 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 | `lease` | yes | `container`, `ed25519-dalek` | Ed25519-signed offline lease containers, per-page AAD binding, monotonic expiry check |
 | `fingerprint` | no | `fast_image_resize` | Versioned `128x128` + `512x512` (and optional `32x32` prefilter) grayscale fingerprints, zero-copy NCC and cosine scoring |
 | `watermark` | no | `oxibch`, `ort` (`load-dynamic`), `fontdue`, `fast_image_resize`, `sha2`, `subtle`, `hex` | `WatermarkEngine` trait, `TrustMarkEngine` (external SHA-256-verified Adobe TrustMark-P weights, bounded-memory reusable sessions, zero downloads), and `MarginStamper` (`2-3%` opacity UTF-8 margin stamp with `crop_box` protection) |
+| `investigate` | no | `fingerprint`, `oximatch` | Display-transform inverse suite (`Original`, involutive OKLab sRGB-luminance `HuePreservingNightInverse`, `RgbInvert`, `SepiaPaperNormalize`, `ContrastStretch`), non-blind `InvestigationPipeline`, `PayloadExtractor` trait seam, and `WatermarkPayloadExtractor` bridge when `watermark` is also enabled |
+| `cli` | no | `container`, `lease`, `fingerprint`, `investigate`, `oxibch`, `clap`, `tracing`, `image` | `oxiseal` CLI binary (`bch`, `container`, `lease`, `fingerprint`, `align`, `vectors`) |
 
 ## Quickstart
 
@@ -166,6 +169,14 @@ OXISEAL_TEST_ORT_DYLIB=/path/to/libonnxruntime.so \
 OXISEAL_TEST_ENCODER_ONNX=/path/to/encoder_P.onnx \
 OXISEAL_TEST_DECODER_ONNX=/path/to/decoder_P.onnx \
 cargo test --locked -p oxiseal --features watermark --test watermark -- --ignored --nocapture
+```
+
+### Run the optional CLI (`oxiseal --features cli`)
+
+```bash
+cargo run -p oxiseal --features cli -- vectors verify
+cargo run -p oxiseal --features cli -- bch encode --payload 0x123456789abcdef0
+cargo run -p oxiseal --features cli -- align --reference ref.png --suspect photo.png --output aligned.png
 ```
 
 ## Checking and building
