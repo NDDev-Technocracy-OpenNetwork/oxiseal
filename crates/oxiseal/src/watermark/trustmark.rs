@@ -4,6 +4,7 @@
 //! with constant-time SHA-256 before loading into reusable, bounded-memory `ort` sessions.
 //! No model weights or ONNX Runtime binaries are bundled or downloaded at build or run time.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -67,13 +68,44 @@ const DECODER_IMAGE_INPUT: &str = "image";
 const DECODER_LOGITS_OUTPUT: &str = "output";
 const HASH_READ_BUFFER_LEN: usize = 64 * 1024;
 
-static SHARED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedOrtDylib {
+    File(PathBuf),
+    SystemDefault(PathBuf),
+}
+
+impl ResolvedOrtDylib {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::SystemDefault(path) => path.as_path(),
+        }
+    }
+
+    fn display_label(&self) -> String {
+        match self {
+            Self::File(path) => path.display().to_string(),
+            Self::SystemDefault(name) => format!("system default ({})", name.display()),
+        }
+    }
+}
+
+struct SharedOrtRuntime {
+    env: Environment,
+    dylib: ResolvedOrtDylib,
+}
+
+static SHARED_ORT_ENV: Mutex<Option<SharedOrtRuntime>> = Mutex::new(None);
 
 /// Bounded-memory ONNX Runtime session configuration for [`TrustMarkEngine`].
 ///
 /// Defaults minimize steady-state and burst RAM usage on memory-constrained servers:
 /// `intra_op_num_threads = 1`, `inter_op_num_threads = 1`, `enable_cpu_mem_arena = false`,
 /// `enable_mem_pattern = false`, and `max_concurrent_inferences = 2`.
+///
+/// Each [`TrustMarkEngine`] owns one encoder `Mutex<Session>` and one decoder `Mutex<Session>`:
+/// setting `max_concurrent_inferences` to `1` serializes all inference across both sessions,
+/// `2` allows at most one `embed` and one `extract` call concurrently, and values above `2` do
+/// not create additional ONNX Runtime sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrtRuntimeConfig {
     /// Threads used within individual ONNX operators (default `1`, must be `>= 1`).
@@ -85,6 +117,10 @@ pub struct OrtRuntimeConfig {
     /// Whether ONNX Runtime enables static memory pattern reuse (default `false`).
     pub enable_mem_pattern: bool,
     /// Maximum simultaneous inference calls allowed through one engine (default `2`, must be `>= 1`).
+    ///
+    /// One engine holds one encoder session mutex and one decoder session mutex: `1` serializes
+    /// all calls, `2` allows at most one `embed` and one `extract` in parallel, and values above
+    /// `2` do not add parallel sessions.
     pub max_concurrent_inferences: usize,
 }
 
@@ -141,6 +177,11 @@ pub struct TrustMarkConfig {
     ///
     /// When `None`, [`TrustMarkEngine::new`] checks the `ORT_DYLIB_PATH` environment variable
     /// and otherwise falls back to the platform default shared-library name.
+    ///
+    /// ONNX Runtime supports only one loaded dynamic library and one process-global environment
+    /// per process. Every [`TrustMarkEngine::new`] call validates this path fail-closed and
+    /// rejects nonexistent paths with [`WatermarkError::MissingArtifact`] or paths that conflict
+    /// with the runtime already loaded in the process with [`WatermarkError::RuntimeLoad`].
     pub ort_dylib_path: Option<PathBuf>,
     /// Residual strength multiplier (default `1.0`, valid range `0.1..=2.0`).
     pub strength: f32,
@@ -331,9 +372,14 @@ impl Drop for InferencePermit<'_> {
 
 /// Thread-safe reusable Adobe TrustMark-P watermarking engine.
 ///
-/// Sessions are built once during construction with telemetry disabled and reused across all
-/// [`WatermarkEngine::embed`] and [`WatermarkEngine::extract`] calls under the configured
-/// concurrency bound.
+/// One engine owns one reusable encoder `Mutex<Session>` and one reusable decoder
+/// `Mutex<Session>`, built once with telemetry disabled and shared across all
+/// [`WatermarkEngine::embed`] and [`WatermarkEngine::extract`] calls. With
+/// `OrtRuntimeConfig::max_concurrent_inferences == 1`, all calls serialize across both sessions;
+/// with `2` (the default), at most one `embed` and one `extract` execute concurrently; values
+/// above `2` do not allocate additional sessions. If a panic occurs while holding an internal
+/// session or concurrency lock, subsequent calls fail closed with
+/// [`WatermarkError::SessionLockPoisoned`].
 pub struct TrustMarkEngine {
     encoder: Mutex<Session>,
     decoder: Mutex<Session>,
@@ -358,50 +404,43 @@ impl std::fmt::Debug for TrustMarkEngine {
 }
 
 impl TrustMarkEngine {
-    /// Verifies external TrustMark-P ONNX weights in constant time, initializes the shared
-    /// dynamically loaded ONNX Runtime environment (with telemetry disabled), and builds
-    /// reusable encoder and decoder sessions.
+    /// Reads and verifies external TrustMark-P ONNX weights once in constant time, initializes
+    /// or validates the shared dynamically loaded ONNX Runtime environment (with telemetry
+    /// disabled), and builds reusable encoder and decoder sessions.
+    ///
+    /// ONNX Runtime allows only one dynamically loaded library and one process-global environment
+    /// per process. Subsequent calls validate `config.ort_dylib_path` (or `ORT_DYLIB_PATH`) and
+    /// fail closed if the requested library is missing or differs from the one already loaded.
     ///
     /// # Errors
     ///
     /// Returns [`WatermarkError`] if configuration validation fails, either weight file is
-    /// missing or fails SHA-256 verification, the ONNX Runtime shared library cannot be loaded,
-    /// or session initialization fails.
+    /// missing or fails SHA-256 verification, the ONNX Runtime shared library is missing,
+    /// conflicts with the loaded runtime, or cannot be loaded, or session initialization fails.
     pub fn new(config: TrustMarkConfig) -> Result<Self, WatermarkError> {
         config.validate()?;
 
-        // Verify both weight files fail-closed before touching ONNX Runtime.
+        // Read and verify both model files once before touching ONNX Runtime.
         let encoder_bytes = read_verified_model_bytes(
             "encoder",
             &config.encoder_path,
             &config.expected_encoder_sha256,
         )?;
-        verify_model_file(
+        let decoder_bytes = read_verified_model_bytes(
             "decoder",
             &config.decoder_path,
             &config.expected_decoder_sha256,
         )?;
 
         let env = shared_ort_environment(config.ort_dylib_path.as_deref())?;
-        let encoder = build_session(&env, &encoder_bytes, &config.runtime)?;
-        drop(encoder_bytes);
-
-        let decoder_bytes = read_verified_model_bytes(
-            "decoder",
-            &config.decoder_path,
-            &config.expected_decoder_sha256,
-        )?;
-        let decoder = build_session(&env, &decoder_bytes, &config.runtime)?;
-        drop(decoder_bytes);
-
-        Ok(Self::from_sessions(encoder, decoder, config))
+        Self::build_from_verified_bytes(&env, encoder_bytes, decoder_bytes, config)
     }
 
     /// Constructs a [`TrustMarkEngine`] using a caller-owned `ort` [`Environment`].
     ///
     /// Use this when the host application already initialized its own process-global ONNX
-    /// Runtime environment. Both ONNX weight files are still verified with constant-time SHA-256
-    /// before building sessions.
+    /// Runtime environment. Both ONNX weight files are read and verified once in constant time
+    /// with SHA-256 before building sessions.
     ///
     /// # Errors
     ///
@@ -418,20 +457,24 @@ impl TrustMarkEngine {
             &config.encoder_path,
             &config.expected_encoder_sha256,
         )?;
-        verify_model_file(
-            "decoder",
-            &config.decoder_path,
-            &config.expected_decoder_sha256,
-        )?;
-
-        let encoder = build_session(env, &encoder_bytes, &config.runtime)?;
-        drop(encoder_bytes);
-
         let decoder_bytes = read_verified_model_bytes(
             "decoder",
             &config.decoder_path,
             &config.expected_decoder_sha256,
         )?;
+
+        Self::build_from_verified_bytes(env, encoder_bytes, decoder_bytes, config)
+    }
+
+    fn build_from_verified_bytes(
+        env: &Environment,
+        encoder_bytes: Vec<u8>,
+        decoder_bytes: Vec<u8>,
+        config: TrustMarkConfig,
+    ) -> Result<Self, WatermarkError> {
+        let encoder = build_session(env, &encoder_bytes, &config.runtime)?;
+        drop(encoder_bytes);
+
         let decoder = build_session(env, &decoder_bytes, &config.runtime)?;
         drop(decoder_bytes);
 
@@ -574,51 +617,78 @@ impl WatermarkEngine for TrustMarkEngine {
 }
 
 fn shared_ort_environment(explicit_path: Option<&Path>) -> Result<Environment, WatermarkError> {
+    // Always validate and canonicalize the caller-requested dylib path first, even when a
+    // process-global ONNX Runtime environment is already active.
+    let env_var = std::env::var_os("ORT_DYLIB_PATH");
+    let requested = resolve_ort_dylib_descriptor(explicit_path, env_var.as_deref())?;
+
     let mut guard = SHARED_ORT_ENV
         .lock()
         .map_err(|_| WatermarkError::SessionLockPoisoned)?;
-    if let Some(env) = guard.as_ref() {
-        return Ok(env.clone());
+    if let Some(existing) = guard.as_ref() {
+        ensure_matching_ort_dylib(&existing.dylib, &requested)?;
+        return Ok(existing.env.clone());
     }
 
-    let dylib_path = resolve_ort_dylib_path(explicit_path)?;
-    let env = ort::init_from(&dylib_path)
+    let env = ort::init_from(requested.as_path())
         .map_err(|err| WatermarkError::RuntimeLoad(err.to_string()))?
         .with_name("oxiseal-trustmark")
         .with_telemetry(false)
         .build()
         .map_err(|err| WatermarkError::RuntimeLoad(err.to_string()))?;
-    *guard = Some(env.clone());
+    *guard = Some(SharedOrtRuntime {
+        env: env.clone(),
+        dylib: requested,
+    });
     Ok(env)
 }
 
-fn resolve_ort_dylib_path(explicit_path: Option<&Path>) -> Result<PathBuf, WatermarkError> {
+fn resolve_ort_dylib_descriptor(
+    explicit_path: Option<&Path>,
+    env_path: Option<&OsStr>,
+) -> Result<ResolvedOrtDylib, WatermarkError> {
     if let Some(path) = explicit_path {
-        if !path.is_file() {
-            return Err(WatermarkError::MissingArtifact {
-                label: "onnxruntime",
-                path: path.to_path_buf(),
-            });
-        }
-        return Ok(path.to_path_buf());
+        return canonicalize_existing_dylib(path);
     }
-    if let Some(env_val) = std::env::var_os("ORT_DYLIB_PATH")
+    if let Some(env_val) = env_path
         && !env_val.is_empty()
     {
-        let path = PathBuf::from(env_val);
-        if !path.is_file() {
-            return Err(WatermarkError::MissingArtifact {
-                label: "onnxruntime",
-                path,
-            });
-        }
-        return Ok(path);
+        return canonicalize_existing_dylib(Path::new(env_val));
     }
-    Ok(PathBuf::from(format!(
+    Ok(ResolvedOrtDylib::SystemDefault(PathBuf::from(format!(
         "{}onnxruntime{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
-    )))
+    ))))
+}
+
+fn canonicalize_existing_dylib(path: &Path) -> Result<ResolvedOrtDylib, WatermarkError> {
+    if !path.is_file() {
+        return Err(WatermarkError::MissingArtifact {
+            label: "onnxruntime",
+            path: path.to_path_buf(),
+        });
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|source| WatermarkError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(ResolvedOrtDylib::File(canonical))
+}
+
+fn ensure_matching_ort_dylib(
+    loaded: &ResolvedOrtDylib,
+    requested: &ResolvedOrtDylib,
+) -> Result<(), WatermarkError> {
+    if loaded == requested {
+        Ok(())
+    } else {
+        Err(WatermarkError::RuntimeLoad(format!(
+            "ONNX Runtime is already loaded in this process from {}; cannot switch to {}",
+            loaded.display_label(),
+            requested.display_label()
+        )))
+    }
 }
 
 fn build_session(
@@ -660,88 +730,126 @@ pub(crate) fn center_crop_square(width: u32, height: u32) -> (u32, u32, u32, u32
 }
 
 /// Center-crops an [`ImageView`] to its largest centered square, resizes bilinearly to
-/// `target_side x target_side`, and converts 8-bit RGB channels to `[-1.0, 1.0]` NCHW `f32`.
+/// `target_side x target_side`, and converts RGB channels to `[-1.0, 1.0]` NCHW `f32`.
+///
+/// For [`PixelFormat::Rgba8`], alpha is preserved through `fast_image_resize` (`PixelType::U8x4`
+/// with default premultiplied `mul_div_alpha` semantics matching Adobe TrustMark-P) and dropped
+/// only after resampling when populating the 3-channel NCHW tensor.
 pub(crate) fn preprocess_image_nchw(
     view: &ImageView<'_>,
     target_side: u32,
 ) -> Result<Vec<f32>, WatermarkError> {
     let (crop_w, crop_h, xpos, ypos) = center_crop_square(view.width(), view.height());
-
-    let mut dst = Image::new(target_side, target_side, PixelType::U8x3);
     let mut resizer = Resizer::new();
-
+    // Default ResizeOptions keeps mul_div_alpha = true for U8x4, matching Adobe TrustMark-P.
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear));
-
-    if view.format() == PixelFormat::Rgb8
-        && view.is_contiguous()
-        && xpos == 0
-        && crop_w == view.width()
-    {
-        // Portrait and square contiguous RGB8 views slice the center square zero-copy without
-        // letting the bilinear filter bleed across the crop boundary.
-        let row_bytes = view.row_bytes();
-        let start = (ypos as usize) * row_bytes;
-        let end = start + (crop_h as usize) * row_bytes;
-        let src = ImageRef::new(crop_w, crop_h, &view.bytes()[start..end], PixelType::U8x3)
-            .map_err(|err| WatermarkError::Resize(err.to_string()))?;
-        resizer
-            .resize(&src, &mut dst, &options)
-            .map_err(|err| WatermarkError::Resize(err.to_string()))?;
-    } else {
-        let crop_rgb = extract_packed_rgb_crop(view, xpos, ypos, crop_w, crop_h);
-        let src = ImageRef::new(crop_w, crop_h, &crop_rgb, PixelType::U8x3)
-            .map_err(|err| WatermarkError::Resize(err.to_string()))?;
-        resizer
-            .resize(&src, &mut dst, &options)
-            .map_err(|err| WatermarkError::Resize(err.to_string()))?;
-    }
 
     let side = target_side as usize;
     let plane = side * side;
-    let rgb = dst.buffer();
     let mut nchw = vec![0.0f32; 3 * plane];
-    for idx in 0..plane {
-        let base = idx * 3;
-        nchw[idx] = (f32::from(rgb[base]) / 255.0) * 2.0 - 1.0;
-        nchw[plane + idx] = (f32::from(rgb[base + 1]) / 255.0) * 2.0 - 1.0;
-        nchw[2 * plane + idx] = (f32::from(rgb[base + 2]) / 255.0) * 2.0 - 1.0;
+    let can_slice_zero_copy = view.is_contiguous() && xpos == 0 && crop_w == view.width();
+
+    match view.format() {
+        PixelFormat::Rgb8 => {
+            let mut dst = Image::new(target_side, target_side, PixelType::U8x3);
+            if can_slice_zero_copy {
+                let row_bytes = view.row_bytes();
+                let start = (ypos as usize) * row_bytes;
+                let end = start + (crop_h as usize) * row_bytes;
+                let src = ImageRef::new(crop_w, crop_h, &view.bytes()[start..end], PixelType::U8x3)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            } else {
+                let crop = extract_packed_crop_bytes(view, xpos, ypos, crop_w, crop_h);
+                let src = ImageRef::new(crop_w, crop_h, &crop, PixelType::U8x3)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            }
+            for (idx, px) in dst.buffer().as_chunks::<3>().0.iter().enumerate() {
+                nchw[idx] = (f32::from(px[0]) / 255.0) * 2.0 - 1.0;
+                nchw[plane + idx] = (f32::from(px[1]) / 255.0) * 2.0 - 1.0;
+                nchw[2 * plane + idx] = (f32::from(px[2]) / 255.0) * 2.0 - 1.0;
+            }
+        }
+        PixelFormat::Rgba8 => {
+            let mut dst = Image::new(target_side, target_side, PixelType::U8x4);
+            if can_slice_zero_copy {
+                let row_bytes = view.row_bytes();
+                let start = (ypos as usize) * row_bytes;
+                let end = start + (crop_h as usize) * row_bytes;
+                let src = ImageRef::new(crop_w, crop_h, &view.bytes()[start..end], PixelType::U8x4)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            } else {
+                let crop = extract_packed_crop_bytes(view, xpos, ypos, crop_w, crop_h);
+                let src = ImageRef::new(crop_w, crop_h, &crop, PixelType::U8x4)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            }
+            for (idx, px) in dst.buffer().as_chunks::<4>().0.iter().enumerate() {
+                nchw[idx] = (f32::from(px[0]) / 255.0) * 2.0 - 1.0;
+                nchw[plane + idx] = (f32::from(px[1]) / 255.0) * 2.0 - 1.0;
+                nchw[2 * plane + idx] = (f32::from(px[2]) / 255.0) * 2.0 - 1.0;
+            }
+        }
+        PixelFormat::Gray8 => {
+            let mut dst = Image::new(target_side, target_side, PixelType::U8);
+            if can_slice_zero_copy {
+                let row_bytes = view.row_bytes();
+                let start = (ypos as usize) * row_bytes;
+                let end = start + (crop_h as usize) * row_bytes;
+                let src = ImageRef::new(crop_w, crop_h, &view.bytes()[start..end], PixelType::U8)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            } else {
+                let crop = extract_packed_crop_bytes(view, xpos, ypos, crop_w, crop_h);
+                let src = ImageRef::new(crop_w, crop_h, &crop, PixelType::U8)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+                resizer
+                    .resize(&src, &mut dst, &options)
+                    .map_err(|err| WatermarkError::Resize(err.to_string()))?;
+            }
+            for (idx, &y) in dst.buffer().iter().enumerate() {
+                let norm = (f32::from(y) / 255.0) * 2.0 - 1.0;
+                nchw[idx] = norm;
+                nchw[plane + idx] = norm;
+                nchw[2 * plane + idx] = norm;
+            }
+        }
     }
+
     Ok(nchw)
 }
 
-fn extract_packed_rgb_crop(
+fn extract_packed_crop_bytes(
     view: &ImageView<'_>,
     xpos: u32,
     ypos: u32,
     crop_w: u32,
     crop_h: u32,
 ) -> Vec<u8> {
+    let channels = view.format().channels();
     let w = crop_w as usize;
     let h = crop_h as usize;
-    let x0 = xpos as usize;
-    let mut out = Vec::with_capacity(w * h * 3);
+    let x_bytes = (xpos as usize) * channels;
+    let row_len = w * channels;
+    let mut out = Vec::with_capacity(row_len * h);
 
     for dy in 0..crop_h {
         let row = view
             .row(ypos + dy)
             .unwrap_or_else(|| unreachable!("crop_y is strictly within view height"));
-        match view.format() {
-            PixelFormat::Rgb8 => {
-                let start = x0 * 3;
-                out.extend_from_slice(&row[start..start + w * 3]);
-            }
-            PixelFormat::Rgba8 => {
-                let slice = &row[x0 * 4..(x0 + w) * 4];
-                for px in slice.as_chunks::<4>().0 {
-                    out.extend_from_slice(&px[..3]);
-                }
-            }
-            PixelFormat::Gray8 => {
-                for &y in &row[x0..x0 + w] {
-                    out.extend_from_slice(&[y, y, y]);
-                }
-            }
-        }
+        out.extend_from_slice(&row[x_bytes..x_bytes + row_len]);
     }
     out
 }
@@ -1063,14 +1171,14 @@ mod tests {
         let width = 12u32;
         let height = 16u32;
         let mut rgb = Rgb8Image::new_filled(width, height, [0, 0, 0]).unwrap();
-        let mut rgba = Rgba8Image::new_filled(width, height, [0, 0, 0, 77]).unwrap();
+        let mut rgba = Rgba8Image::new_filled(width, height, [0, 0, 0, 255]).unwrap();
         let mut gray = Gray8Image::new_filled(width, height, [0]).unwrap();
         for y in 0..height {
             for x in 0..width {
                 let v = ((x * 13 + y * 29) & 0xff) as u8;
                 let idx = (y * width + x) as usize;
                 rgb.bytes_mut()[idx * 3..idx * 3 + 3].copy_from_slice(&[v, v, v]);
-                rgba.bytes_mut()[idx * 4..idx * 4 + 4].copy_from_slice(&[v, v, v, 77]);
+                rgba.bytes_mut()[idx * 4..idx * 4 + 4].copy_from_slice(&[v, v, v, 255]);
                 gray.bytes_mut()[idx] = v;
             }
         }
@@ -1215,5 +1323,149 @@ mod tests {
             decode_logits(&codec, &nan_logits, DEFAULT_SCHEMA, false),
             Err(WatermarkError::Inference(_))
         ));
+    }
+
+    #[test]
+    fn rgba_preprocess_is_alpha_aware_without_transparent_color_bleed() {
+        // Adjacent transparent red (200, 0, 0, 0) and opaque black (0, 0, 0, 255):
+        // alpha-premultiplied bilinear resizing (matching Adobe TrustMark-P) gives transparent
+        // pixels zero color weight, so the red channel stays strictly at 0 (-1.0 in [-1, 1]).
+        let rgba = Rgba8Image::from_vec(
+            2,
+            2,
+            vec![
+                200, 0, 0, 0, 0, 0, 0, 255, // row 0
+                200, 0, 0, 0, 0, 0, 0, 255, // row 1
+            ],
+        )
+        .unwrap();
+
+        let tensor = preprocess_image_nchw(&rgba.as_image_view(), DECODER_SIDE).unwrap();
+        let plane = (DECODER_SIDE as usize) * (DECODER_SIDE as usize);
+        let red_plane = &tensor[..plane];
+        assert!(
+            red_plane.iter().all(|&v| (v + 1.0).abs() < 1e-6),
+            "transparent red bled into resized NCHW red plane (max={})",
+            red_plane.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        );
+    }
+
+    #[test]
+    fn ort_dylib_descriptor_and_mismatch_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("oxiseal-dylib-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_a = dir.join("libort_a.so");
+        let lib_b = dir.join("libort_b.so");
+        let missing = dir.join("does_not_exist.so");
+        std::fs::write(&lib_a, b"a").unwrap();
+        std::fs::write(&lib_b, b"b").unwrap();
+
+        // Nonexistent explicit and env paths fail closed with MissingArtifact.
+        assert!(matches!(
+            resolve_ort_dylib_descriptor(Some(&missing), None),
+            Err(WatermarkError::MissingArtifact {
+                label: "onnxruntime",
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_ort_dylib_descriptor(None, Some(missing.as_os_str())),
+            Err(WatermarkError::MissingArtifact {
+                label: "onnxruntime",
+                ..
+            })
+        ));
+
+        // Canonical path matches equivalent non-canonical path to the same file.
+        let non_canonical_a = dir.join(".").join("libort_a.so");
+        let resolved_a = resolve_ort_dylib_descriptor(Some(&lib_a), None).unwrap();
+        let resolved_a_alias = resolve_ort_dylib_descriptor(Some(&non_canonical_a), None).unwrap();
+        assert_eq!(resolved_a, resolved_a_alias);
+        ensure_matching_ort_dylib(&resolved_a, &resolved_a_alias).unwrap();
+
+        // Distinct file or system-default mismatch fails closed with RuntimeLoad.
+        let resolved_b = resolve_ort_dylib_descriptor(Some(&lib_b), None).unwrap();
+        let resolved_default = resolve_ort_dylib_descriptor(None, None).unwrap();
+        assert!(matches!(
+            ensure_matching_ort_dylib(&resolved_a, &resolved_b),
+            Err(WatermarkError::RuntimeLoad(_))
+        ));
+        assert!(matches!(
+            ensure_matching_ort_dylib(&resolved_a, &resolved_default),
+            Err(WatermarkError::RuntimeLoad(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiny_strided_and_extreme_aspect_inputs_preprocess_and_blend_without_panics() {
+        let plane = (ENCODER_SIDE as usize) * (ENCODER_SIDE as usize);
+        let mut residual = vec![0.05f32; 3 * plane];
+        let means = prepare_boundary_mitigated_residual(&mut residual);
+
+        // Tiny dimensions: 1x1, 3x3, 16x16 across contiguous RGB, padded-stride RGB, RGBA, Gray.
+        for (w, h) in [(1u32, 1u32), (3, 3), (16, 16), (3, 16), (16, 3)] {
+            let stride = (w as usize) * 3 + 7;
+            let mut strided = vec![0xaa; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * stride + x * 3;
+                    strided[i] = 90;
+                    strided[i + 1] = 120;
+                    strided[i + 2] = 150;
+                }
+            }
+            let view: ImageView<'_> = Rgb8View::new(&strided, w, h, stride).unwrap().into();
+            let enc_in = preprocess_image_nchw(&view, ENCODER_SIDE).unwrap();
+            let dec_in = preprocess_image_nchw(&view, DECODER_SIDE).unwrap();
+            assert_eq!(enc_in.len(), 3 * plane);
+            assert_eq!(
+                dec_in.len(),
+                3 * (DECODER_SIDE as usize) * (DECODER_SIDE as usize)
+            );
+            assert!(
+                enc_in
+                    .iter()
+                    .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+            );
+            assert!(
+                dec_in
+                    .iter()
+                    .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+            );
+
+            let blended = apply_residual_to_image(&view, &residual, means).unwrap();
+            assert_eq!((blended.width(), blended.height()), (w, h));
+            assert_eq!(blended.format(), PixelFormat::Rgb8);
+
+            let rgba = Rgba8Image::new_filled(w, h, [90, 120, 150, 188]).unwrap();
+            let blended_rgba =
+                apply_residual_to_image(&rgba.as_image_view(), &residual, means).unwrap();
+            assert_eq!(blended_rgba.format(), PixelFormat::Rgba8);
+            assert!(
+                blended_rgba
+                    .bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 188)
+            );
+
+            let gray = Gray8Image::new_filled(w, h, [110]).unwrap();
+            let blended_gray =
+                apply_residual_to_image(&gray.as_image_view(), &residual, means).unwrap();
+            assert_eq!(blended_gray.format(), PixelFormat::Rgb8);
+        }
+
+        // Extreme aspect ratios (4096x2 and 2x4096): bounded scratch memory, zero panics.
+        for (w, h) in [(4096u32, 2u32), (2u32, 4096u32)] {
+            let img = Rgb8Image::new_filled(w, h, [120, 130, 140]).unwrap();
+            let enc_in = preprocess_image_nchw(&img.as_image_view(), ENCODER_SIDE).unwrap();
+            assert_eq!(enc_in.len(), 3 * plane);
+            let out = apply_residual_to_image(&img.as_image_view(), &residual, means).unwrap();
+            assert_eq!((out.width(), out.height()), (w, h));
+            assert_eq!(out.format(), PixelFormat::Rgb8);
+        }
     }
 }

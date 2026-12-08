@@ -288,7 +288,9 @@ impl MarginStamper {
     ///
     /// # Errors
     ///
-    /// Returns [`WatermarkError::InvalidConfig`] if `config` validation fails.
+    /// Returns [`WatermarkError::InvalidConfig`] if `config` validation fails, or
+    /// [`WatermarkError::MarginTooSmall`] if the text cannot fit inside the selected margin strip
+    /// without clipping even at [`MIN_STAMP_FONT_SIZE_PX`] (leaving `buffer` unmodified).
     pub fn stamp_in_place(
         &self,
         buffer: &mut PixelBuffer,
@@ -308,35 +310,54 @@ impl MarginStamper {
             initial_bitmap.height,
         );
 
-        // Shrink font size gently when an outer margin strip is narrower than requested font size,
-        // staying within MIN_STAMP_FONT_SIZE_PX so the stamp fits without touching crop_box.
-        let bitmap = match strip_kind {
-            MarginStripKind::Top | MarginStripKind::Bottom
-                if strip.height() > 0 && initial_bitmap.height > strip.height() =>
-            {
-                let target_h = strip.height().saturating_sub(2).max(1) as f32;
-                let ratio = target_h / (initial_bitmap.height as f32);
-                let scaled_px = (config.font_size_px * ratio).max(MIN_STAMP_FONT_SIZE_PX);
-                self.rasterize_text(&config.text, scaled_px)
+        // Shrink font size proportionally down to MIN_STAMP_FONT_SIZE_PX whenever the initial
+        // raster exceeds either dimension of the selected strip.
+        let mut bitmap = initial_bitmap;
+        let mut current_px = config.font_size_px;
+        for _ in 0..2 {
+            if bitmap.width <= strip.width() && bitmap.height <= strip.height() {
+                break;
             }
-            MarginStripKind::Left | MarginStripKind::Right
-                if strip.width() > 0 && initial_bitmap.width > strip.width() =>
-            {
-                let target_w = strip.width().saturating_sub(2).max(1) as f32;
-                let ratio = target_w / (initial_bitmap.width as f32);
-                let scaled_px = (config.font_size_px * ratio).max(MIN_STAMP_FONT_SIZE_PX);
-                self.rasterize_text(&config.text, scaled_px)
+            if current_px <= MIN_STAMP_FONT_SIZE_PX || strip.is_empty() {
+                break;
             }
-            _ => initial_bitmap,
-        };
+            let ratio_w = if bitmap.width > strip.width() {
+                (strip.width() as f32) / (bitmap.width as f32)
+            } else {
+                1.0
+            };
+            let ratio_h = if bitmap.height > strip.height() {
+                (strip.height() as f32) / (bitmap.height as f32)
+            } else {
+                1.0
+            };
+            let ratio = ratio_w.min(ratio_h) * 0.98;
+            let next_px = (current_px * ratio).clamp(MIN_STAMP_FONT_SIZE_PX, current_px);
+            if (next_px - current_px).abs() < f32::EPSILON {
+                current_px = MIN_STAMP_FONT_SIZE_PX;
+            } else {
+                current_px = next_px;
+            }
+            bitmap = self.rasterize_text(&config.text, current_px);
+        }
 
-        if bitmap.width == 0 || bitmap.height == 0 || strip.is_empty() {
+        if bitmap.width == 0 || bitmap.height == 0 {
             return Ok(StampBounds {
                 x: strip.x0,
                 y: strip.y0,
                 width: 0,
                 height: 0,
                 drawn_pixels: 0,
+            });
+        }
+
+        // Fail closed before drawing any pixel if the text still cannot fit without clipping.
+        if bitmap.width > strip.width() || bitmap.height > strip.height() {
+            return Err(WatermarkError::MarginTooSmall {
+                required_width: bitmap.width,
+                required_height: bitmap.height,
+                available_width: strip.width(),
+                available_height: strip.height(),
             });
         }
 

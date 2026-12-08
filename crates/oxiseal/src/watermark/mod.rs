@@ -109,6 +109,21 @@ pub enum WatermarkError {
     /// Caller-supplied font bytes could not be parsed as TrueType or OpenType.
     #[error("invalid font data: {0}")]
     InvalidFont(String),
+    /// Selected margin strip cannot fit the configured stamp text without clipping, even at the
+    /// minimum supported font size.
+    #[error(
+        "margin strip ({available_width}x{available_height}px) is too small for stamp ({required_width}x{required_height}px)"
+    )]
+    MarginTooSmall {
+        /// Width in pixels required by the rasterized stamp text.
+        required_width: u32,
+        /// Height in pixels required by the rasterized stamp text.
+        required_height: u32,
+        /// Available width in pixels of the selected target strip.
+        available_width: u32,
+        /// Available height in pixels of the selected target strip.
+        available_height: u32,
+    },
     /// Internal synchronization lock was poisoned by a panic on another thread.
     #[error("watermark session lock poisoned")]
     SessionLockPoisoned,

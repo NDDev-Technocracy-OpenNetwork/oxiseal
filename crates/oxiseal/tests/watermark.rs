@@ -561,6 +561,87 @@ fn margin_stamp_respects_crop_box_without_touching_content_pixels() {
     assert!(full_bounds.drawn_pixels > 0);
 }
 
+#[test]
+fn trustmark_engine_rejects_nonexistent_ort_dylib_after_weight_verification() {
+    let dir = TempDirGuard::new("missing-dylib");
+    let encoder_path = dir.path.join("encoder_P.onnx");
+    let decoder_path = dir.path.join("decoder_P.onnx");
+    let enc_bytes = b"verified encoder placeholder bytes";
+    let dec_bytes = b"verified decoder placeholder bytes";
+    std::fs::write(&encoder_path, enc_bytes).unwrap();
+    std::fs::write(&decoder_path, dec_bytes).unwrap();
+
+    let mut cfg = TrustMarkConfig::new(&encoder_path, &decoder_path);
+    cfg.expected_encoder_sha256 = hex::encode(Sha256::digest(enc_bytes));
+    cfg.expected_decoder_sha256 = hex::encode(Sha256::digest(dec_bytes));
+    cfg.ort_dylib_path = Some(dir.path.join("does-not-exist-libonnxruntime.so"));
+
+    assert!(matches!(
+        TrustMarkEngine::new(cfg),
+        Err(WatermarkError::MissingArtifact {
+            label: "onnxruntime",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn margin_stamp_fails_closed_when_margin_strip_too_small_without_partial_drawing() {
+    let font_bytes = build_synthetic_utf8_ttf();
+    let stamper = MarginStamper::from_font_bytes(&font_bytes).unwrap();
+
+    // 1000x1000 page with only a 10 px right outer margin: long identifier cannot fit even at 6 px.
+    let mut page = Rgb8Image::new_filled(1000, 1000, [248, 246, 240])
+        .unwrap()
+        .into_buffer();
+    let before_page = page.bytes().to_vec();
+    let mut cfg = MarginStampConfig::new("OXISEAL-2026-000000000000000001");
+    cfg.placement = MarginPlacement::SafeOuterMargin;
+    cfg.crop_box = Some(NormalizedCropBox::new(0.0, 0.0, 0.99, 1.0).unwrap());
+
+    let err = stamper.stamp_in_place(&mut page, &cfg).unwrap_err();
+    match err {
+        WatermarkError::MarginTooSmall {
+            required_width,
+            required_height,
+            available_width,
+            available_height,
+        } => {
+            assert_eq!(available_width, 10);
+            assert_eq!(available_height, 1000);
+            assert!(required_width > available_width);
+            assert!(required_height > 0);
+        }
+        other => panic!("expected MarginTooSmall, got {other:?}"),
+    }
+    assert_eq!(
+        page.bytes(),
+        before_page.as_slice(),
+        "buffer must remain unmodified on MarginTooSmall"
+    );
+
+    // Tiny image with no crop_box: even minimum 6 px text cannot fit horizontally or vertically.
+    let mut tiny = Rgb8Image::new_filled(12, 8, [240, 240, 240])
+        .unwrap()
+        .into_buffer();
+    let before_tiny = tiny.bytes().to_vec();
+    let tiny_cfg = MarginStampConfig::new("ID-42");
+    let tiny_err = stamper.stamp_in_place(&mut tiny, &tiny_cfg).unwrap_err();
+    assert!(matches!(
+        tiny_err,
+        WatermarkError::MarginTooSmall {
+            available_width: 12,
+            available_height: 8,
+            ..
+        }
+    ));
+    assert_eq!(
+        tiny.bytes(),
+        before_tiny.as_slice(),
+        "tiny buffer must remain unmodified on MarginTooSmall"
+    );
+}
+
 fn synthetic_scanned_page_rgb(width: u32, height: u32) -> Rgb8Image {
     let mut img = Rgb8Image::new_filled(width, height, [242, 237, 224]).unwrap();
     let mut rng: u64 = 0x517c_c1b7_2722_0a95;
