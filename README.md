@@ -1,6 +1,6 @@
 # oxiseal
 
-Pure-Rust copyright protection primitives: random-access encrypted media containers, device-bound offline leases, multi-resolution perceptual pixel fingerprints, and binary BCH error-correcting codes. Built by [NDDev](https://nddev.ai).
+Pure-Rust copyright protection primitives: random-access encrypted media containers, device-bound offline leases, multi-resolution perceptual pixel fingerprints, optional invisible forensic watermarking with visible margin stamping, and binary BCH error-correcting codes. Built by [NDDev](https://nddev.ai).
 
 Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]` and strict zero-warning Clippy checks.
 
@@ -8,7 +8,7 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 
 | Crate | Purpose | Key capabilities |
 | ----- | ------- | ---------------- |
-| `oxiseal` | Media encryption, leases, and pixel fingerprinting | Zero-copy pixel views, AES-256-GCM random-access containers, Ed25519 offline leases, perceptual grayscale fingerprints |
+| `oxiseal` | Media encryption, leases, pixel fingerprinting, and watermarking | Zero-copy pixel views, AES-256-GCM random-access containers, Ed25519 offline leases, perceptual grayscale fingerprints, optional TrustMark-P watermarking and UTF-8 margin stamping |
 | `oxibch` | Binary BCH error-correcting codes | `GF(2^7)` (`POLYNOMIAL = 137`) bounded-distance BCH codec (`d_min = 11`, `t = 5`) and 100-bit BCH-5 watermark envelope (61-bit payload + 35-bit parity + 4-bit schema) |
 
 ## Feature flags (`oxiseal`)
@@ -19,6 +19,7 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 | `container` | yes | `aes-gcm`, `sha2`, `getrandom`, `zeroize`, `subtle`, `serde`, `serde_json`, `hex` | Random-access AES-256-GCM page containers, KEK/DEK wrapping, HTTP Range index |
 | `lease` | yes | `container`, `ed25519-dalek` | Ed25519-signed offline lease containers, per-page AAD binding, monotonic expiry check |
 | `fingerprint` | no | `fast_image_resize` | Versioned `128x128` + `512x512` (and optional `32x32` prefilter) grayscale fingerprints, zero-copy NCC and cosine scoring |
+| `watermark` | no | `oxibch`, `ort` (`load-dynamic`), `fontdue`, `fast_image_resize`, `sha2`, `subtle`, `hex` | `WatermarkEngine` trait, `TrustMarkEngine` (external SHA-256-verified Adobe TrustMark-P weights, bounded-memory reusable sessions, zero downloads), and `MarginStamper` (`2-3%` opacity UTF-8 margin stamp with `crop_box` protection) |
 
 ## Quickstart
 
@@ -125,6 +126,46 @@ let ctx = ExpectedLeaseContext {
 let page = lease.open_page(1, &dek, &ctx)?;
 assert_eq!(page, b"leased page 1");
 # Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Invisible watermarking and margin stamping (`oxiseal::watermark`)
+
+`TrustMarkEngine` verifies external Adobe TrustMark-P ONNX weights (`encoder_P.onnx` and `decoder_P.onnx`, MIT License) with constant-time SHA-256 checks before loading an external `libonnxruntime` shared library (`ORT_DYLIB_PATH` or `TrustMarkConfig::ort_dylib_path`). No model weights or runtime binaries are bundled or downloaded.
+
+```rust,no_run
+use oxiseal::pixel::Rgb8Image;
+use oxiseal::watermark::{
+    MarginStampConfig, MarginStamper, NormalizedCropBox, TrustMarkConfig, TrustMarkEngine,
+    WatermarkEngine,
+};
+
+let mut config = TrustMarkConfig::new("/path/to/encoder_P.onnx", "/path/to/decoder_P.onnx");
+config.ort_dylib_path = Some("/path/to/libonnxruntime.so".into());
+let engine = TrustMarkEngine::new(config)?;
+
+let page = Rgb8Image::new_filled(1600, 2200, [242, 237, 224])?;
+let payload = 0x1234_5678_9abc_def0 & oxibch::MAX_PAYLOAD_61;
+let mut watermarked = engine.embed(&page.as_image_view(), payload)?;
+
+// Optional low-opacity (2.5%) visible margin stamp strictly outside the content crop_box.
+let font_bytes = std::fs::read("/path/to/font.ttf")?;
+let stamper = MarginStamper::from_font_bytes(&font_bytes)?;
+let mut stamp_cfg = MarginStampConfig::new("ID-42");
+stamp_cfg.crop_box = Some(NormalizedCropBox::new(0.08, 0.06, 0.92, 0.94)?);
+stamper.stamp_in_place(&mut watermarked, &stamp_cfg)?;
+
+let decoded = engine.extract(&watermarked.as_view())?;
+assert_eq!(decoded.payload, payload);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Run the ignored live ONNX round-trip integration test with real external artifacts:
+
+```bash
+OXISEAL_TEST_ORT_DYLIB=/path/to/libonnxruntime.so \
+OXISEAL_TEST_ENCODER_ONNX=/path/to/encoder_P.onnx \
+OXISEAL_TEST_DECODER_ONNX=/path/to/decoder_P.onnx \
+cargo test --locked -p oxiseal --features watermark --test watermark -- --ignored --nocapture
 ```
 
 ## Checking and building

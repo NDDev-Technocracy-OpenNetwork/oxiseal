@@ -30,14 +30,26 @@ container = [
 ]
 lease = ["container", "dep:ed25519-dalek"]
 fingerprint = ["dep:fast_image_resize"]
+watermark = [
+  "dep:fast_image_resize",
+  "dep:fontdue",
+  "dep:hex",
+  "dep:ort",
+  "dep:oxibch",
+  "dep:sha2",
+  "dep:subtle",
+]
 
 [dependencies]
 thiserror = { workspace = true }
 aes-gcm = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 fast_image_resize = { workspace = true, optional = true }
+fontdue = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+oxibch = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

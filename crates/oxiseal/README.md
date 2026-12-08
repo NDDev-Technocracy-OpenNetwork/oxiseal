@@ -1,6 +1,6 @@
 # oxiseal
 
-Pure-Rust copyright protection primitives: zero-copy stride-explicit pixel views, random-access AES-256-GCM storage containers, Ed25519-signed device-bound offline leases, and versioned multi-resolution grayscale perceptual fingerprints. Built by [NDDev](https://nddev.ai).
+Pure-Rust copyright protection primitives: zero-copy stride-explicit pixel views, random-access AES-256-GCM storage containers, Ed25519-signed device-bound offline leases, versioned multi-resolution grayscale perceptual fingerprints, and optional invisible watermarking with low-opacity visible margin stamping. Built by [NDDev](https://nddev.ai).
 
 Compiles with `#![forbid(unsafe_code)]` across all features.
 
@@ -11,6 +11,7 @@ Compiles with `#![forbid(unsafe_code)]` across all features.
 - `container`: Random-access AES-256-GCM page containers with configurable 4-byte magic, `u16` version, canonical no-whitespace JSON AAD domain, KEK/DEK key wrapping, and HTTP Range page index.
 - `lease` (implies `container`): Ed25519-signed offline lease containers with strict pre-parse signature verification, canonical per-page AAD binding, caller-extensible metadata, and sleep-inclusive monotonic expiry evaluation.
 - `fingerprint`: Deterministic Rec.709 grayscale `128x128` + `512x512` (and optional `32x32` fast prefilter) perceptual pixel fingerprints with zero-copy NCC and cosine similarity scoring.
+- `watermark`: Swappable `WatermarkEngine` trait, Adobe TrustMark-P inference via dynamically loaded `ort` (`load-dynamic`, zero downloads, fail-closed SHA-256 weight verification, bounded-memory reusable sessions) wired to `oxibch::Bch5Codec`, and pure-Rust `fontdue` UTF-8 low-opacity visible margin stamping with normalized `crop_box` content protection.
 
 ## License and attribution
 
