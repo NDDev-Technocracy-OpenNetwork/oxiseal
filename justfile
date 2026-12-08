@@ -31,18 +31,21 @@ test:
     cargo clippy --locked -p oxiseal --no-default-features --features container --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features lease --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features fingerprint --all-targets -- -D warnings
+    cargo clippy --locked -p oxiseal --no-default-features --features watermark --all-targets -- -D warnings
     cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
     cargo nextest run --locked --workspace
     cargo nextest run --locked -p oxiseal --no-default-features
     cargo nextest run --locked -p oxiseal --no-default-features --features container
     cargo nextest run --locked -p oxiseal --no-default-features --features lease
     cargo nextest run --locked -p oxiseal --no-default-features --features fingerprint
+    cargo nextest run --locked -p oxiseal --no-default-features --features watermark
     cargo nextest run --locked --workspace --all-features
     cargo test --locked --workspace --doc --all-features
     cargo test --locked -p oxiseal --doc --no-default-features
     cargo test --locked -p oxiseal --doc --no-default-features --features container
     cargo test --locked -p oxiseal --doc --no-default-features --features lease
     cargo test --locked -p oxiseal --doc --no-default-features --features fingerprint
+    cargo test --locked -p oxiseal --doc --no-default-features --features watermark
 
 # Builds release artifacts across the full workspace.
 build:
@@ -52,5 +55,7 @@ build:
 verify: check test build
     RUSTDOCFLAGS="--cfg docsrs" cargo doc --locked --workspace --all-features --no-deps
     cargo package --locked --workspace --list
-    cargo package --locked --workspace
+    cargo package --locked -p oxibch --offline
+    # Transitional until oxibch 0.1.0 is published on crates.io; restore full package verification afterward.
+    cargo package --locked -p oxiseal --no-verify --exclude-lockfile
     test -z "$(find target/package -maxdepth 1 -name '*.crate' -size +1048575c)"

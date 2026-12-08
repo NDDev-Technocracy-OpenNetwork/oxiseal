@@ -8,8 +8,10 @@ Third-party notices:
 Adobe TrustMark
 https://github.com/adobe/trustmark
 The GF(2^7) binary BCH parameters, 100-bit watermark envelope layout, and
-reference test vectors in crates/oxibch follow Adobe TrustMark, licensed
-under the MIT License:
+reference test vectors in crates/oxibch, as well as the TrustMark-P image
+preprocessing, residual scaling, and boundary-artifact mitigation in
+crates/oxiseal/src/watermark, follow Adobe TrustMark, licensed under the
+MIT License:
 
 Copyright 2023-2024 Adobe
 All Rights Reserved.
