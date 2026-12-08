@@ -1,0 +1,48 @@
+[package]
+name = "oxiseal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Copyright protection, encrypted media containers, offline leases, and perceptual pixel fingerprinting in Rust, built by NDDev (https://nddev.ai)."
+readme = "README.md"
+keywords = ["watermark", "encryption", "drm", "forensics", "avif"]
+categories = ["cryptography", "multimedia::images", "encoding"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["container", "lease"]
+container = [
+  "dep:aes-gcm",
+  "dep:getrandom",
+  "dep:hex",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:sha2",
+  "dep:subtle",
+  "dep:zeroize",
+]
+lease = ["container", "dep:ed25519-dalek"]
+fingerprint = ["dep:fast_image_resize"]
+
+[dependencies]
+thiserror = { workspace = true }
+aes-gcm = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+fast_image_resize = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[lints]
+workspace = true
