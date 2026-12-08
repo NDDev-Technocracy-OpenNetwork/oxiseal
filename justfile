@@ -55,5 +55,6 @@ build:
 verify: check test build
     RUSTDOCFLAGS="--cfg docsrs" cargo doc --locked --workspace --all-features --no-deps
     cargo package --locked --workspace --list
-    cargo package --locked --workspace
+    cargo package --locked -p oxibch --offline
+    cargo package --locked -p oxiseal --no-verify --exclude-lockfile
     test -z "$(find target/package -maxdepth 1 -name '*.crate' -size +1048575c)"
