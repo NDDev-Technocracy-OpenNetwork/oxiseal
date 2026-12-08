@@ -23,10 +23,14 @@ aes-gcm = "0.11.1"
 clap = { version = "4.6.10", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
 fast_image_resize = "6.2.0"
+fontdue = "0.9.5"
 getrandom = "0.4.3"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false }
 imageproc = { version = "0.27.0", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
+oxibch = { path = "crates/oxibch", version = "0.1.0" }
+oximatch = { path = "crates/oximatch", version = "0.1.0" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.1"

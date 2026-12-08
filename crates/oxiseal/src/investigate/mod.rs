@@ -74,6 +74,32 @@ impl PayloadExtractor for NoopPayloadExtractor {
     }
 }
 
+/// Adapts any [`crate::watermark::WatermarkEngine`] into a [`PayloadExtractor`] for
+/// [`InvestigationPipeline`].
+///
+/// Maps `Ok(decoded)` into [`ExtractedPayload`] and converts extraction failures into
+/// `None` so [`InvestigationPipeline`] can fall through to [`InvestigationOutcome::ContentMatchedNoPayload`]
+/// or try subsequent display transforms.
+#[cfg(all(feature = "watermark", feature = "investigate"))]
+#[derive(Debug, Clone, Copy)]
+pub struct WatermarkPayloadExtractor<'a, E: crate::watermark::WatermarkEngine + ?Sized>(pub &'a E);
+
+#[cfg(all(feature = "watermark", feature = "investigate"))]
+impl<E: crate::watermark::WatermarkEngine + ?Sized> PayloadExtractor
+    for WatermarkPayloadExtractor<'_, E>
+{
+    fn extract(&self, image: &ImageView<'_>) -> Option<ExtractedPayload> {
+        match self.0.extract(image) {
+            Ok(decoded) => Some(ExtractedPayload {
+                payload: decoded.payload,
+                schema: decoded.schema,
+                corrected_bits: decoded.corrected_bits,
+            }),
+            Err(_) => None,
+        }
+    }
+}
+
 /// Errors returned by [`InvestigationPipeline`] setup or execution.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InvestigateError {

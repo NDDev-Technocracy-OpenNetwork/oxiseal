@@ -675,3 +675,109 @@ fn rejects_duplicate_transforms_and_preserves_suspect_format_on_mixed_inputs() {
     ));
     assert_eq!(extractor.seen_rgb8.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(all(feature = "watermark", feature = "investigate"))]
+#[test]
+fn watermark_payload_extractor_bridge_runs_only_when_content_verifies() {
+    use oxiseal::investigate::WatermarkPayloadExtractor;
+    use oxiseal::pixel::PixelBuffer;
+    use oxiseal::watermark::{DecodedWatermark, WatermarkEngine, WatermarkError};
+
+    struct MockWatermarkEngine {
+        calls: AtomicUsize,
+        result: Result<DecodedWatermark, &'static str>,
+    }
+
+    impl WatermarkEngine for MockWatermarkEngine {
+        fn scheme_id(&self) -> &str {
+            "mock-watermark"
+        }
+
+        fn embed(
+            &self,
+            _image: &ImageView<'_>,
+            _payload: u64,
+        ) -> Result<PixelBuffer, WatermarkError> {
+            Err(WatermarkError::InvalidConfig("not used in test".into()))
+        }
+
+        fn extract(&self, _image: &ImageView<'_>) -> Result<DecodedWatermark, WatermarkError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.result {
+                Ok(decoded) => Ok(decoded.clone()),
+                Err(msg) => Err(WatermarkError::InvalidConfig((*msg).to_string())),
+            }
+        }
+    }
+
+    let (w, h) = (320u32, 400u32);
+    let page_a = synthetic_color_page(w, h, 0x7711);
+    let page_b = synthetic_color_page(w, h, 0x8822);
+    let pipeline = InvestigationPipeline::new(InvestigationConfig {
+        transforms: vec![DisplayTransform::Original],
+        ..InvestigationConfig::default()
+    })
+    .unwrap();
+
+    // 1. Matching content drives WatermarkPayloadExtractor end to end.
+    let ok_engine = MockWatermarkEngine {
+        calls: AtomicUsize::new(0),
+        result: Ok(DecodedWatermark {
+            payload: 0x00ab_cdef_0123_4567,
+            schema: 0b0001,
+            corrected_bits: 3,
+            scheme: "mock-watermark".to_string(),
+        }),
+    };
+    let bridge = WatermarkPayloadExtractor(&ok_engine);
+    let matched = pipeline
+        .investigate(
+            &page_a.as_image_view(),
+            &page_a.as_image_view(),
+            None,
+            &bridge,
+        )
+        .unwrap();
+    assert!(matches!(
+        matched.outcome,
+        InvestigationOutcome::Matched {
+            payload: 0x00ab_cdef_0123_4567,
+            schema: 0b0001,
+            corrected_bits: 3,
+            ..
+        }
+    ));
+    assert_eq!(ok_engine.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Unrelated content skips WatermarkPayloadExtractor completely (0 calls).
+    let skipped = pipeline
+        .investigate(
+            &page_b.as_image_view(),
+            &page_a.as_image_view(),
+            None,
+            &bridge,
+        )
+        .unwrap();
+    assert_eq!(skipped.outcome, InvestigationOutcome::Unaligned);
+    assert_eq!(ok_engine.calls.load(Ordering::SeqCst), 1);
+
+    // 3. Extraction error maps cleanly to None -> ContentMatchedNoPayload.
+    let err_engine = MockWatermarkEngine {
+        calls: AtomicUsize::new(0),
+        result: Err("no watermark present"),
+    };
+    let err_bridge = WatermarkPayloadExtractor(&err_engine);
+    let no_payload = pipeline
+        .investigate(
+            &page_a.as_image_view(),
+            &page_a.as_image_view(),
+            None,
+            &err_bridge,
+        )
+        .unwrap();
+    assert!(matches!(
+        no_payload.outcome,
+        InvestigationOutcome::ContentMatchedNoPayload { .. }
+    ));
+    assert_eq!(err_engine.calls.load(Ordering::SeqCst), 1);
+}

@@ -31,6 +31,7 @@ test:
     cargo clippy --locked -p oxiseal --no-default-features --features container --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features lease --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features fingerprint --all-targets -- -D warnings
+    cargo clippy --locked -p oxiseal --no-default-features --features watermark --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features investigate --all-targets -- -D warnings
     cargo clippy --locked -p oxiseal --no-default-features --features cli --all-targets -- -D warnings
     cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
@@ -39,6 +40,7 @@ test:
     cargo nextest run --locked -p oxiseal --no-default-features --features container
     cargo nextest run --locked -p oxiseal --no-default-features --features lease
     cargo nextest run --locked -p oxiseal --no-default-features --features fingerprint
+    cargo nextest run --locked -p oxiseal --no-default-features --features watermark
     cargo nextest run --locked -p oxiseal --no-default-features --features investigate
     cargo nextest run --locked -p oxiseal --no-default-features --features cli
     cargo nextest run --locked --workspace --all-features
@@ -47,6 +49,7 @@ test:
     cargo test --locked -p oxiseal --doc --no-default-features --features container
     cargo test --locked -p oxiseal --doc --no-default-features --features lease
     cargo test --locked -p oxiseal --doc --no-default-features --features fingerprint
+    cargo test --locked -p oxiseal --doc --no-default-features --features watermark
     cargo test --locked -p oxiseal --doc --no-default-features --features investigate
     cargo test --locked -p oxiseal --doc --no-default-features --features cli
 
