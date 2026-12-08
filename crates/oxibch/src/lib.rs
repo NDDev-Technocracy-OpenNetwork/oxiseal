@@ -6,9 +6,17 @@
 //! and reference test vectors follow Adobe TrustMark (`https://github.com/adobe/trustmark`,
 //! MIT License).
 //!
-//! All decoding is strictly fail-closed: a codeword is accepted only when at most `5` bit
-//! flips occurred, trailing byte-padding bits stay zero, and re-encoding the recovered
-//! payload yields zero residual syndrome.
+//! Decoding is fail-closed bounded-distance BCH decoding (`t = 5`, minimum Hamming distance
+//! `d_min = 11`):
+//!
+//! - Every `0..=5` bit-flip pattern is guaranteed to recover the exact original 61-bit payload.
+//! - Any received word outside every radius-5 Hamming ball, whose correction would flip a
+//!   canonical zero-padding bit, whose re-encoded syndrome is non-zero, or whose schema differs
+//!   in strict mode returns an error with zero nearest-neighbor fallback.
+//! - Because binary BCH(`t = 5`) has minimum distance `d_min = 11`, specific 6-bit error
+//!   patterns can land at Hamming distance 5 from a distinct valid codeword (`5 + 6 = 11`).
+//!   Forensic systems should pair sparse random 61-bit identifiers with content fingerprinting
+//!   rather than treating BCH parity alone as a cryptographic MAC.
 
 //! # Example
 //!
@@ -200,11 +208,13 @@ impl Bch5Codec {
         Ok(bits_to_string(&bits))
     }
 
-    /// Decodes a 100-bit codeword against [`DEFAULT_SCHEMA`] (`0b0001`), tolerating up to `5`
-    /// total bit flips across payload, parity, and schema positions.
+    /// Decodes a 100-bit codeword against [`DEFAULT_SCHEMA`] (`0b0001`) using bounded-distance
+    /// decoding (`t = 5`, `d_min = 11`), recovering every `0..=5` bit-flip pattern across
+    /// payload, parity, and schema positions.
     ///
-    /// Decoding fails closed when total flips exceed `5`, any canonical zero-padding bit would
-    /// be modified, or re-encoding the recovered payload leaves a non-zero syndrome.
+    /// Fails closed with [`BchError::Uncorrectable`] whenever the received word lies outside
+    /// every radius-5 Hamming ball, would alter a canonical zero-padding bit, or leaves a
+    /// non-zero residual syndrome on re-encoding.
     ///
     /// # Errors
     ///
@@ -769,5 +779,43 @@ mod tests {
         let hard = threshold_soft_bits(&logits);
         assert_eq!(hard, bits);
         assert_eq!(codec.decode(&hard).unwrap().payload, payload);
+    }
+
+    #[test]
+    fn bch5_distance_11_boundary_probe_is_documented() {
+        // Binary BCH(t = 5) over GF(2^7) has minimum Hamming distance d_min = 11.
+        // Flipping 6 bits on a weight-11 codeword difference lands at Hamming distance 5
+        // from the neighboring valid codeword (5 + 6 = 11). Bounded-distance decoding
+        // decodes into that radius-5 ball; forensic callers pair sparse random 61-bit IDs
+        // with content fingerprinting to prevent false attribution.
+        let codec = Bch5Codec::new();
+        let original: u64 = 0x1555_5555_5555_5555;
+        let neighbor: u64 = 0x1555_7555_5555_5555;
+        let cw_orig = codec.encode(original).unwrap();
+        let cw_neighbor = codec.encode(neighbor).unwrap();
+
+        let diff_positions: Vec<usize> = cw_orig
+            .iter()
+            .zip(&cw_neighbor)
+            .enumerate()
+            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+            .collect();
+        assert_eq!(
+            diff_positions,
+            vec![15, 64, 73, 77, 81, 84, 85, 87, 88, 89, 95]
+        );
+        assert_eq!(diff_positions.len(), 11);
+
+        let mut received = cw_orig;
+        for pos in [15, 64, 73, 77, 81, 84] {
+            received[pos] ^= 1;
+        }
+        let expected = DecodedPayload {
+            payload: neighbor,
+            schema: DEFAULT_SCHEMA,
+            corrected_bits: 5,
+        };
+        assert_eq!(codec.decode(&received).unwrap(), expected);
+        assert_eq!(codec.decode_strict(&received).unwrap(), expected);
     }
 }

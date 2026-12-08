@@ -19,8 +19,10 @@ Run all commands via `just`:
 
 - Keep `#![forbid(unsafe_code)]` and `clippy::all = "deny"` enabled across all workspace crates.
 - Verify Ed25519 signatures over exact raw header bytes before parsing lease manifest JSON.
+- Serialize lease manifests with recursive `BTreeMap`-sorted canonical JSON independent of `serde_json/preserve_order`.
+- Enforce `MAX_LEASE_TIMESTAMP` (`253_402_300_799`), consecutive 1-based page numbers (`1..=N`), and strict contiguous lease body layouts with no holes, overlaps, or trailing bytes.
 - Build page and object AAD from caller-supplied expected context, never from untrusted container headers.
 - Refuse repeated nonces inside a container or lease writer, and release no plaintext on authentication failure.
-- Keep `oxibch` decoding fail-closed: require at most `t` errors, intact zero-padding bits, and zero residual syndrome on re-encoding.
+- Keep `oxibch` bounded-distance decoding (`t = 5`, `d_min = 11`) fail-closed: guarantee exact recovery for all `0..=5` bit flips and reject any word outside every radius-5 Hamming ball, with non-zero canonical padding bits, residual syndrome errors, or mismatched schema in strict mode. Forensic callers pair sparse random 61-bit IDs with content fingerprinting to prevent false attribution from distance-11 miscorrections.
 - Keep container, lease, and fingerprint profiles generic and caller-configurable with no product-specific defaults.
-- Preserve Apache-2.0 `LICENSE` and `NOTICE` (including MIT attribution for Adobe TrustMark BCH parameters) in every publishable crate directory.
+- Preserve Apache-2.0 `LICENSE` and `NOTICE` (including the full MIT notice for Adobe TrustMark BCH parameters) in every publishable crate directory.

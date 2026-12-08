@@ -44,7 +44,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -65,6 +65,8 @@ pub const DEFAULT_VERSION: u16 = 2;
 pub const SIGNATURE_LEN: usize = 64;
 /// Fixed header prefix length before manifest bytes: magic (4) + version (2) + manifest_len (4).
 pub const FIXED_HEADER_PREFIX_LEN: usize = 4 + 2 + 4;
+/// Maximum supported UTC Unix timestamp in seconds (`9999-12-31T23:59:59Z`).
+pub const MAX_LEASE_TIMESTAMP: u64 = 253_402_300_799;
 
 /// Errors returned by offline lease signing, verification, and page decryption.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -87,8 +89,8 @@ pub enum LeaseError {
     /// A mandatory identity field (`user_id_hash`, `device_id`, `asset_id`, `issuance_id`) was malformed.
     #[error("invalid lease identity field: {0}")]
     InvalidIdentity(&'static str),
-    /// Lease timestamps were invalid (`lease_expires_at <= issued_at`).
-    #[error("lease expiry must be strictly greater than issued_at")]
+    /// Lease timestamps were out of range (`> MAX_LEASE_TIMESTAMP`) or `lease_expires_at <= issued_at`.
+    #[error("lease timestamps must satisfy issued_at < lease_expires_at <= MAX_LEASE_TIMESTAMP")]
     InvalidTimestamps,
     /// Page table was empty, out of order, had duplicate page numbers, overlapping ranges, or escaped body bounds.
     #[error("invalid lease page table: {0}")]
@@ -239,6 +241,9 @@ pub fn lease_page_aad(
     validate_canonical_uuid(issuance_id, "issuance_id")?;
     if page_number == 0 {
         return Err(LeaseError::InvalidPageTable("page_number must be >= 1"));
+    }
+    if lease_expires_at > MAX_LEASE_TIMESTAMP {
+        return Err(LeaseError::InvalidTimestamps);
     }
     serde_json::to_vec(&(
         user_id_hash,
@@ -427,54 +432,111 @@ impl<'a, M> LeaseContainer<'a, M> {
     }
 }
 
+fn validate_timestamps(issued_at: u64, lease_expires_at: u64) -> Result<(), LeaseError> {
+    if issued_at > MAX_LEASE_TIMESTAMP
+        || lease_expires_at > MAX_LEASE_TIMESTAMP
+        || lease_expires_at <= issued_at
+    {
+        return Err(LeaseError::InvalidTimestamps);
+    }
+    Ok(())
+}
+
 fn validate_manifest<M>(manifest: &LeaseManifest<M>, body_len: u64) -> Result<(), LeaseError> {
     validate_user_id_hash(&manifest.user_id_hash)?;
     validate_canonical_uuid(&manifest.device_id, "device_id")?;
     validate_canonical_uuid(&manifest.asset_id, "asset_id")?;
     validate_canonical_uuid(&manifest.issuance_id, "issuance_id")?;
-    if manifest.lease_expires_at <= manifest.issued_at {
-        return Err(LeaseError::InvalidTimestamps);
-    }
+    validate_timestamps(manifest.issued_at, manifest.lease_expires_at)?;
     if manifest.pages.is_empty() {
         return Err(LeaseError::InvalidPageTable(
             "lease manifest must contain at least one page",
         ));
     }
 
-    let mut prev_page = 0u32;
-    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(manifest.pages.len());
-    for entry in &manifest.pages {
-        if entry.page_number == 0 || entry.page_number <= prev_page {
+    let mut expected_offset = 0u64;
+    for (idx, entry) in manifest.pages.iter().enumerate() {
+        let expected_page = u32::try_from(idx)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(LeaseError::InvalidPageTable("page count exceeds u32"))?;
+        if entry.page_number != expected_page {
             return Err(LeaseError::InvalidPageTable(
-                "page numbers must be >= 1 and strictly ascending",
+                "page numbers must be consecutive starting at 1",
             ));
         }
-        prev_page = entry.page_number;
-
         if (entry.length as usize) < RECORD_OVERHEAD {
             return Err(LeaseError::InvalidPageTable(
                 "page record shorter than nonce and tag",
             ));
         }
-        let end = entry
-            .offset
+        if entry.offset != expected_offset {
+            return Err(LeaseError::InvalidPageTable(
+                "page records must fill the body contiguously from offset 0",
+            ));
+        }
+        expected_offset = expected_offset
             .checked_add(u64::from(entry.length))
             .ok_or(LeaseError::InvalidPageTable("page range overflows u64"))?;
-        if end > body_len {
+        if expected_offset > body_len {
             return Err(LeaseError::InvalidPageTable(
                 "page range exceeds container body",
             ));
         }
-        ranges.push((entry.offset, end));
     }
 
-    ranges.sort_unstable_by_key(|&(start, _)| start);
-    for pair in ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(LeaseError::InvalidPageTable("page ranges overlap"));
-        }
+    if expected_offset != body_len {
+        return Err(LeaseError::InvalidPageTable(
+            "body contains trailing bytes outside the page table",
+        ));
     }
     Ok(())
+}
+
+/// Recursively writes compact UTF-8 JSON with every object's keys sorted via `BTreeMap`,
+/// guaranteeing byte-exact canonical output even when downstream crates enable
+/// `serde_json/preserve_order`.
+fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), LeaseError> {
+    match value {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => serde_json::to_writer(&mut *out, value)
+            .map_err(|err| LeaseError::InvalidManifest(err.to_string())),
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (key, val)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, key)
+                    .map_err(|err| LeaseError::InvalidManifest(err.to_string()))?;
+                out.push(b':');
+                write_canonical_json(val, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+    }
+}
+
+fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, LeaseError> {
+    let mut out = Vec::new();
+    write_canonical_json(value, &mut out)?;
+    Ok(out)
 }
 
 fn map_container_err(err: ContainerError) -> LeaseError {
@@ -532,9 +594,7 @@ impl<'a, M: Serialize> LeaseBuilder<'a, M> {
         validate_canonical_uuid(&device_id, "device_id")?;
         validate_canonical_uuid(&asset_id, "asset_id")?;
         validate_canonical_uuid(&issuance_id, "issuance_id")?;
-        if lease_expires_at <= issued_at {
-            return Err(LeaseError::InvalidTimestamps);
-        }
+        validate_timestamps(issued_at, lease_expires_at)?;
         Ok(Self {
             profile,
             signing_key,
@@ -582,10 +642,13 @@ impl<'a, M: Serialize> LeaseBuilder<'a, M> {
         plaintext: &[u8],
         metadata: M,
     ) -> Result<(), LeaseError> {
-        let prev = self.manifest.pages.last().map_or(0, |p| p.page_number);
-        if page_number == 0 || page_number <= prev {
+        let expected_page = u32::try_from(self.manifest.pages.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(LeaseError::InvalidPageTable("page count exceeds u32"))?;
+        if page_number != expected_page {
             return Err(LeaseError::InvalidPageTable(
-                "page numbers must be >= 1 and strictly ascending",
+                "page numbers must be consecutive starting at 1",
             ));
         }
         if !self.nonces.insert(nonce) {
@@ -628,11 +691,11 @@ impl<'a, M: Serialize> LeaseBuilder<'a, M> {
                 "lease container must hold at least one page",
             ));
         }
-        // Convert through serde_json::Value so object keys serialize in canonical sorted order.
+        // Recursively sort all JSON object keys via BTreeMap so canonical bytes stay identical
+        // even when downstream crates enable serde_json/preserve_order.
         let value = serde_json::to_value(&self.manifest)
             .map_err(|err| LeaseError::InvalidManifest(err.to_string()))?;
-        let manifest_bytes = serde_json::to_vec(&value)
-            .map_err(|err| LeaseError::InvalidManifest(err.to_string()))?;
+        let manifest_bytes = canonical_json_bytes(&value)?;
         let manifest_len = u32::try_from(manifest_bytes.len())
             .map_err(|_| LeaseError::InvalidManifest("manifest exceeds u32 bytes".to_owned()))?;
 
@@ -816,23 +879,168 @@ mod tests {
         );
     }
 
+    fn sign_raw_manifest(
+        profile: LeaseProfile,
+        signing_key: &SigningKey,
+        manifest: &serde_json::Value,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let manifest_json = canonical_json_bytes(manifest).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&profile.magic);
+        buf.extend_from_slice(&profile.version.to_be_bytes());
+        buf.extend_from_slice(&(manifest_json.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&manifest_json);
+        let sig = signing_key.sign(&buf).to_bytes();
+        buf.extend_from_slice(&sig);
+        buf.extend_from_slice(body);
+        buf
+    }
+
     #[test]
-    fn rejects_overlapping_and_out_of_bounds_signed_page_ranges() {
+    fn enforces_strict_contiguous_body_and_consecutive_page_numbers() {
         let profile = LeaseProfile::default();
         let signing_key = SigningKey::from_bytes(&[0x33; 32]);
         let verifying_key = signing_key.verifying_key();
+        let dek = Key256::from_bytes([0x42; 32]);
 
-        let sign_manifest = |manifest_json: &[u8], body: &[u8]| {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&profile.magic);
-            buf.extend_from_slice(&profile.version.to_be_bytes());
-            buf.extend_from_slice(&(manifest_json.len() as u32).to_be_bytes());
-            buf.extend_from_slice(manifest_json);
-            let sig = signing_key.sign(&buf).to_bytes();
-            buf.extend_from_slice(&sig);
-            buf.extend_from_slice(body);
-            buf
-        };
+        // Builder rejects starting at page 2 and skipping page 2 (1 -> 3).
+        let mut b_first2 = LeaseBuilder::<EmptyMetadata>::new(
+            profile,
+            &signing_key,
+            &dek,
+            USER,
+            DEVICE,
+            ASSET,
+            ISSUANCE,
+            100,
+            200,
+        )
+        .unwrap();
+        assert_eq!(
+            b_first2.add_page(2, b"p2", EmptyMetadata {}),
+            Err(LeaseError::InvalidPageTable(
+                "page numbers must be consecutive starting at 1"
+            ))
+        );
+
+        let mut b_skip = LeaseBuilder::<EmptyMetadata>::new(
+            profile,
+            &signing_key,
+            &dek,
+            USER,
+            DEVICE,
+            ASSET,
+            ISSUANCE,
+            100,
+            200,
+        )
+        .unwrap();
+        b_skip.add_page(1, b"p1", EmptyMetadata {}).unwrap();
+        assert_eq!(
+            b_skip.add_page(3, b"p3", EmptyMetadata {}),
+            Err(LeaseError::InvalidPageTable(
+                "page numbers must be consecutive starting at 1"
+            ))
+        );
+
+        // Parser rejects first page == 2.
+        let first_two = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 100,
+            "lease_expires_at": 200,
+            "pages": [
+                { "page_number": 2, "offset": 0, "length": 40 }
+            ]
+        });
+        let raw_first_two = sign_raw_manifest(profile, &signing_key, &first_two, &[0u8; 40]);
+        assert!(matches!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_first_two
+            ),
+            Err(LeaseError::InvalidPageTable(
+                "page numbers must be consecutive starting at 1"
+            ))
+        ));
+
+        // Parser rejects skipped sequence [1, 3].
+        let skipped = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 100,
+            "lease_expires_at": 200,
+            "pages": [
+                { "page_number": 1, "offset": 0, "length": 40 },
+                { "page_number": 3, "offset": 40, "length": 40 }
+            ]
+        });
+        let raw_skipped = sign_raw_manifest(profile, &signing_key, &skipped, &[0u8; 80]);
+        assert!(matches!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_skipped
+            ),
+            Err(LeaseError::InvalidPageTable(
+                "page numbers must be consecutive starting at 1"
+            ))
+        ));
+
+        // Leading hole: first record starts at offset 10 instead of 0.
+        let leading_hole = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 100,
+            "lease_expires_at": 200,
+            "pages": [
+                { "page_number": 1, "offset": 10, "length": 40 }
+            ]
+        });
+        let raw_leading = sign_raw_manifest(profile, &signing_key, &leading_hole, &[0u8; 50]);
+        assert!(matches!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_leading
+            ),
+            Err(LeaseError::InvalidPageTable(
+                "page records must fill the body contiguously from offset 0"
+            ))
+        ));
+
+        // Interior hole: [0..40) followed by [50..90).
+        let interior_hole = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 100,
+            "lease_expires_at": 200,
+            "pages": [
+                { "page_number": 1, "offset": 0, "length": 40 },
+                { "page_number": 2, "offset": 50, "length": 40 }
+            ]
+        });
+        let raw_interior = sign_raw_manifest(profile, &signing_key, &interior_hole, &[0u8; 90]);
+        assert!(matches!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_interior
+            ),
+            Err(LeaseError::InvalidPageTable(
+                "page records must fill the body contiguously from offset 0"
+            ))
+        ));
 
         // Overlapping ranges: [0..40) and [30..70) inside 80-byte body.
         let overlapping = serde_json::json!({
@@ -847,14 +1055,40 @@ mod tests {
                 { "page_number": 2, "offset": 30, "length": 40 }
             ]
         });
-        let raw_overlap = sign_manifest(&serde_json::to_vec(&overlapping).unwrap(), &[0u8; 80]);
+        let raw_overlap = sign_raw_manifest(profile, &signing_key, &overlapping, &[0u8; 80]);
         assert!(matches!(
             LeaseContainer::<serde_json::Value>::parse_and_verify(
                 profile,
                 &verifying_key,
                 &raw_overlap
             ),
-            Err(LeaseError::InvalidPageTable("page ranges overlap"))
+            Err(LeaseError::InvalidPageTable(
+                "page records must fill the body contiguously from offset 0"
+            ))
+        ));
+
+        // Trailing unaccounted bytes: [0..28) inside 100-byte body.
+        let trailing = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 100,
+            "lease_expires_at": 200,
+            "pages": [
+                { "page_number": 1, "offset": 0, "length": 28 }
+            ]
+        });
+        let raw_trailing = sign_raw_manifest(profile, &signing_key, &trailing, &[0u8; 100]);
+        assert!(matches!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_trailing
+            ),
+            Err(LeaseError::InvalidPageTable(
+                "body contains trailing bytes outside the page table"
+            ))
         ));
 
         // Out-of-bounds range: [0..40) inside 39-byte body.
@@ -869,7 +1103,7 @@ mod tests {
                 { "page_number": 1, "offset": 0, "length": 40 }
             ]
         });
-        let raw_oob = sign_manifest(&serde_json::to_vec(&oob).unwrap(), &[0u8; 39]);
+        let raw_oob = sign_raw_manifest(profile, &signing_key, &oob, &[0u8; 39]);
         assert!(matches!(
             LeaseContainer::<serde_json::Value>::parse_and_verify(
                 profile,
@@ -880,6 +1114,143 @@ mod tests {
                 "page range exceeds container body"
             ))
         ));
+    }
+
+    #[test]
+    fn enforces_max_lease_timestamp_boundary_in_builder_and_parser() {
+        let profile = LeaseProfile::default();
+        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let dek = Key256::from_bytes([0x66; 32]);
+
+        // Boundary MAX_LEASE_TIMESTAMP (253_402_300_799) succeeds in both builder and parser.
+        let mut ok_builder = LeaseBuilder::<EmptyMetadata>::new(
+            profile,
+            &signing_key,
+            &dek,
+            USER,
+            DEVICE,
+            ASSET,
+            ISSUANCE,
+            1,
+            MAX_LEASE_TIMESTAMP,
+        )
+        .unwrap();
+        ok_builder
+            .add_page_with_nonce(1, [0x77; 12], b"max ts page", EmptyMetadata {})
+            .unwrap();
+        let bytes = ok_builder.build().unwrap();
+        let parsed =
+            LeaseContainer::<EmptyMetadata>::parse_and_verify(profile, &verifying_key, &bytes)
+                .unwrap();
+        assert_eq!(parsed.manifest().lease_expires_at, MAX_LEASE_TIMESTAMP);
+
+        // MAX_LEASE_TIMESTAMP + 1 (253_402_300_800) fails in builder.
+        assert_eq!(
+            LeaseBuilder::<EmptyMetadata>::new(
+                profile,
+                &signing_key,
+                &dek,
+                USER,
+                DEVICE,
+                ASSET,
+                ISSUANCE,
+                1,
+                MAX_LEASE_TIMESTAMP + 1,
+            )
+            .unwrap_err(),
+            LeaseError::InvalidTimestamps
+        );
+
+        // MAX_LEASE_TIMESTAMP + 1 fails in parser even with a valid signature.
+        let over_max = serde_json::json!({
+            "user_id_hash": USER,
+            "device_id": DEVICE,
+            "asset_id": ASSET,
+            "issuance_id": ISSUANCE,
+            "issued_at": 1,
+            "lease_expires_at": MAX_LEASE_TIMESTAMP + 1,
+            "pages": [
+                { "page_number": 1, "offset": 0, "length": 28 }
+            ]
+        });
+        let raw_over = sign_raw_manifest(profile, &signing_key, &over_max, &[0u8; 28]);
+        assert_eq!(
+            LeaseContainer::<serde_json::Value>::parse_and_verify(
+                profile,
+                &verifying_key,
+                &raw_over
+            )
+            .unwrap_err(),
+            LeaseError::InvalidTimestamps
+        );
+    }
+
+    #[test]
+    fn canonical_manifest_json_sorts_nested_keys_deterministically() {
+        #[derive(Serialize, Deserialize)]
+        struct NestedInner {
+            z_inner: u32,
+            a_inner: u32,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        struct UnsortedMeta {
+            zeta: String,
+            nested: NestedInner,
+            alpha: u32,
+        }
+
+        let profile = LeaseProfile::default();
+        let signing_key = SigningKey::from_bytes(&[0x24; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let dek = Key256::from_bytes([0x42; 32]);
+
+        let mut builder = LeaseBuilder::<UnsortedMeta>::new(
+            profile,
+            &signing_key,
+            &dek,
+            USER,
+            DEVICE,
+            ASSET,
+            ISSUANCE,
+            1_800_000_000,
+            1_800_604_800,
+        )
+        .unwrap();
+        builder
+            .add_page_with_nonce(
+                1,
+                [0x11; 12],
+                b"nested test",
+                UnsortedMeta {
+                    zeta: "last".to_owned(),
+                    nested: NestedInner {
+                        z_inner: 2,
+                        a_inner: 1,
+                    },
+                    alpha: 7,
+                },
+            )
+            .unwrap();
+        let bytes = builder.build().unwrap();
+        let parsed =
+            LeaseContainer::<serde_json::Value>::parse_and_verify(profile, &verifying_key, &bytes)
+                .unwrap();
+
+        let manifest_len = u32::from_be_bytes(bytes[6..10].try_into().unwrap()) as usize;
+        let manifest_str = std::str::from_utf8(
+            &bytes[FIXED_HEADER_PREFIX_LEN..FIXED_HEADER_PREFIX_LEN + manifest_len],
+        )
+        .unwrap();
+
+        // Top-level keys start with asset_id and end with user_id_hash; nested keys are sorted too.
+        assert!(manifest_str.starts_with(r#"{"asset_id":"#));
+        assert!(manifest_str.ends_with(&format!(r#""user_id_hash":"{USER}"}}"#)));
+        assert!(manifest_str.contains(
+            r#"{"alpha":7,"length":39,"nested":{"a_inner":1,"z_inner":2},"offset":0,"page_number":1,"zeta":"last"}"#
+        ));
+        assert_eq!(parsed.manifest().pages[0].metadata["nested"]["a_inner"], 1);
     }
 
     #[test]

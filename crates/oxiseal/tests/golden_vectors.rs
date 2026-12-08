@@ -64,8 +64,8 @@ mod container_vectors {
                 let (ciphertext, tag) = record[NONCE_LEN..].split_at(plain.len());
                 json!({
                     "page_index": index,
-                    "offset": entry.offset,
-                    "length": entry.length,
+                    "offset": entry.offset(),
+                    "length": entry.length(),
                     "http_range": entry.http_range_header(),
                     "plaintext_hex": hex::encode(plain),
                     "nonce_hex": hex::encode(nonce),
@@ -194,8 +194,8 @@ mod container_vectors {
         for page in vector["pages"].as_array().unwrap().iter().rev() {
             let idx = page["page_index"].as_u64().unwrap() as u32;
             let entry = header.page(idx).unwrap();
-            assert_eq!(entry.offset, page["offset"].as_u64().unwrap());
-            assert_eq!(entry.length, page["length"].as_u64().unwrap() as u32);
+            assert_eq!(entry.offset(), page["offset"].as_u64().unwrap());
+            assert_eq!(entry.length(), page["length"].as_u64().unwrap() as u32);
             assert_eq!(
                 entry.http_range_header(),
                 page["http_range"].as_str().unwrap()

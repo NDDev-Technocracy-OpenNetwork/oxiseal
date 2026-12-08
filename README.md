@@ -9,7 +9,7 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 | Crate | Purpose | Key capabilities |
 | ----- | ------- | ---------------- |
 | `oxiseal` | Media encryption, leases, and pixel fingerprinting | Zero-copy pixel views, AES-256-GCM random-access containers, Ed25519 offline leases, perceptual grayscale fingerprints |
-| `oxibch` | Binary BCH error-correcting codes | `GF(2^7)` (`POLYNOMIAL = 137`) BCH codec and 100-bit BCH-5 watermark envelope (61-bit payload + 35-bit parity + 4-bit schema) |
+| `oxibch` | Binary BCH error-correcting codes | `GF(2^7)` (`POLYNOMIAL = 137`) bounded-distance BCH codec (`d_min = 11`, `t = 5`) and 100-bit BCH-5 watermark envelope (61-bit payload + 35-bit parity + 4-bit schema) |
 
 ## Feature flags (`oxiseal`)
 
@@ -23,6 +23,8 @@ Every first-party crate in this workspace compiles with `#![forbid(unsafe_code)]
 ## Quickstart
 
 ### Encode and recover a 61-bit BCH-5 payload (`oxibch`)
+
+`Bch5Codec` guarantees exact recovery for every `0..=5` bit-flip pattern (`d_min = 11`, `t = 5`) and fails closed (`BchError::Uncorrectable`) for any received word outside every radius-5 Hamming ball, with non-zero canonical padding bits, residual syndrome errors, or mismatched schema in strict mode. Because a weight-6 error pattern can land at Hamming distance 5 from another valid distance-11 codeword, forensic applications pair sparse random 61-bit IDs with content fingerprinting to prevent false attribution.
 
 ```rust
 use oxibch::Bch5Codec;

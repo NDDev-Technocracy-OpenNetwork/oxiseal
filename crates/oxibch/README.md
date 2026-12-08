@@ -7,7 +7,7 @@ Pure-Rust binary BCH error-correcting codes over `GF(2^7)` (`POLYNOMIAL = 137`) 
 - `#![forbid(unsafe_code)]`, zero heap allocations in encode and decode paths.
 - General `BchCodec` over `GF(2^7)` (`m = 7`, `n = 127`, `t` in `1..=8`).
 - Dedicated `Bch5Codec` for 100-bit watermark codewords: 61-bit opaque `u64` payload + 35-bit BCH-5 parity + 4-bit schema header (default `0b0001`).
-- Fail-closed decoding: corrects at most `5` bit flips, checks intact zero-padding bits, and re-verifies zero residual syndrome before returning a payload.
+- Fail-closed bounded-distance decoding (`t = 5`, minimum Hamming distance `d_min = 11`): guarantees exact recovery for every `0..=5` bit-flip pattern and returns `Err(BchError::Uncorrectable)` for any received word outside every radius-5 Hamming ball, with non-zero canonical padding bits, residual syndrome errors, or mismatched schema bits in strict mode. Because a weight-6 error pattern can mathematically land within Hamming distance 5 of a distinct distance-11 codeword, forensic applications should pair sparse random 61-bit IDs with content fingerprinting rather than relying on BCH parity alone as a cryptographic MAC.
 
 ## Example
 

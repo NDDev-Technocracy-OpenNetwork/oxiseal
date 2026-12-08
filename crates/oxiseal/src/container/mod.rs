@@ -600,16 +600,48 @@ pub fn unwrap_key(
     Ok(Key256::from_bytes(key_bytes))
 }
 
-/// Location of a sealed page record inside the container file.
+/// Validated location of a sealed page record inside the container file.
+///
+/// Construction guarantees `length >= RECORD_OVERHEAD` (28 bytes) and that `offset + length`
+/// does not overflow `u64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageEntry {
-    /// Absolute byte offset from the start of the container file.
-    pub offset: u64,
-    /// Total sealed record length in bytes (`nonce + ciphertext + tag`).
-    pub length: u32,
+    offset: u64,
+    length: u32,
 }
 
 impl PageEntry {
+    /// Creates a validated page entry whose length is at least [`RECORD_OVERHEAD`] (28 bytes)
+    /// and whose end offset (`offset + length`) fits within `u64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::InvalidIndex`] if `length < RECORD_OVERHEAD` or `offset + length`
+    /// overflows `u64`.
+    pub const fn new(offset: u64, length: u32) -> Result<Self, ContainerError> {
+        if (length as usize) < RECORD_OVERHEAD {
+            return Err(ContainerError::InvalidIndex(
+                "record shorter than nonce and tag",
+            ));
+        }
+        if offset.checked_add(length as u64).is_none() {
+            return Err(ContainerError::InvalidIndex("container length overflows"));
+        }
+        Ok(Self { offset, length })
+    }
+
+    /// Absolute byte offset from the start of the container file.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Total sealed record length in bytes (`nonce + ciphertext + tag`).
+    #[must_use]
+    pub const fn length(&self) -> u32 {
+        self.length
+    }
+
     /// Half-open byte range `offset..(offset + length)` in the container file.
     #[must_use]
     pub const fn range(&self) -> Range<u64> {
@@ -619,7 +651,7 @@ impl PageEntry {
     /// Inclusive HTTP `Range` header value (`bytes=start-end`) for single-request page reads.
     #[must_use]
     pub fn http_range_header(&self) -> String {
-        let end = self.offset + u64::from(self.length).saturating_sub(1);
+        let end = self.offset + u64::from(self.length) - 1;
         format!("bytes={}-{end}", self.offset)
     }
 }
@@ -691,10 +723,9 @@ impl ContainerHeader {
             let length = plaintext_len.checked_add(RECORD_OVERHEAD as u32).ok_or(
                 ContainerError::InvalidIndex("page record length exceeds u32"),
             )?;
-            pages.push(PageEntry { offset, length });
-            offset = offset
-                .checked_add(u64::from(length))
-                .ok_or(ContainerError::InvalidIndex("container length overflows"))?;
+            let entry = PageEntry::new(offset, length)?;
+            offset = entry.range().end;
+            pages.push(entry);
         }
         Ok(Self {
             document_sha256,
@@ -801,15 +832,9 @@ impl ContainerHeader {
                     "records must follow the header contiguously",
                 ));
             }
-            if (length as usize) < RECORD_OVERHEAD {
-                return Err(ContainerError::InvalidIndex(
-                    "record shorter than nonce and tag",
-                ));
-            }
-            expected_offset = expected_offset
-                .checked_add(u64::from(length))
-                .ok_or(ContainerError::InvalidIndex("container length overflows"))?;
-            pages.push(PageEntry { offset, length });
+            let entry = PageEntry::new(offset, length)?;
+            expected_offset = entry.range().end;
+            pages.push(entry);
         }
 
         Ok(Self {
@@ -1201,5 +1226,42 @@ mod tests {
             ),
             Err(ContainerError::InvalidIndex(_))
         ));
+    }
+
+    #[test]
+    fn page_entry_is_overflow_proof_by_construction() {
+        assert_eq!(
+            PageEntry::new(u64::MAX, RECORD_OVERHEAD as u32),
+            Err(ContainerError::InvalidIndex("container length overflows"))
+        );
+        assert_eq!(
+            PageEntry::new(
+                u64::MAX - (RECORD_OVERHEAD as u64) + 1,
+                RECORD_OVERHEAD as u32
+            ),
+            Err(ContainerError::InvalidIndex("container length overflows"))
+        );
+        assert_eq!(
+            PageEntry::new(0, (RECORD_OVERHEAD - 1) as u32),
+            Err(ContainerError::InvalidIndex(
+                "record shorter than nonce and tag"
+            ))
+        );
+        assert_eq!(
+            PageEntry::new(0, 0),
+            Err(ContainerError::InvalidIndex(
+                "record shorter than nonce and tag"
+            ))
+        );
+
+        let max_valid_offset = u64::MAX - (RECORD_OVERHEAD as u64);
+        let entry = PageEntry::new(max_valid_offset, RECORD_OVERHEAD as u32).unwrap();
+        assert_eq!(entry.offset(), max_valid_offset);
+        assert_eq!(entry.length(), RECORD_OVERHEAD as u32);
+        assert_eq!(entry.range(), max_valid_offset..u64::MAX);
+        assert_eq!(
+            entry.http_range_header(),
+            format!("bytes={max_valid_offset}-{}", u64::MAX - 1)
+        );
     }
 }
