@@ -122,7 +122,7 @@ let ctx = ExpectedLeaseContext {
 };
 let page = lease.open_page(1, &dek, &ctx)?;
 assert_eq!(page, b"leased page 1");
-# Ok::<(), oxiseal::lease::LeaseError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Checking and building

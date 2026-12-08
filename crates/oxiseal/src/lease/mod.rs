@@ -41,7 +41,7 @@
 //! assert!(MonotonicLeaseCheck::is_expired_for_manifest(1_000_000, lease.manifest()));
 //! let ctx = ExpectedLeaseContext { user_id_hash: user, device_id: device };
 //! assert_eq!(lease.open_page(1, &dek, &ctx)?, b"page 1");
-//! # Ok::<(), oxiseal::lease::LeaseError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::collections::HashSet;
