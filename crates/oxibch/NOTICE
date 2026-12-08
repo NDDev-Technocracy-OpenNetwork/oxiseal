@@ -1,0 +1,10 @@
+oxiseal
+Copyright 2026 Danil Silantyev, NDDev
+https://nddev.ai
+Source: https://github.com/NDDev-Technocracy-OpenNetwork/oxiseal
+
+Third-party notices:
+The GF(2^7) binary BCH parameters, 100-bit watermark envelope layout, and
+reference test vectors in crates/oxibch follow Adobe TrustMark
+(https://github.com/adobe/trustmark), Copyright 2023-2024 Adobe, licensed
+under the MIT License.
