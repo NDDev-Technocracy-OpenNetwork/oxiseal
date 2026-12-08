@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use oximatch::{
-    AlignConfig, Homography, MatchError, align_gray8, align_rgb8, align_rgba8,
-    solve_homography_4point, warp_perspective_gray8,
+    AlignConfig, Descriptor, Homography, Keypoint, MAX_GRID_DIMENSION, MatchError, align_gray8,
+    align_rgb8, align_rgba8, match_descriptors, solve_homography_4point, warp_perspective_gray8,
 };
 
 struct Rng(u64);
@@ -536,4 +536,118 @@ fn rgb8_rgba8_determinism_and_error_validation() {
         warp_perspective_gray8(&gray, w, h, w, h, &singular, 0),
         Err(MatchError::DegenerateHomography)
     );
+}
+
+#[test]
+fn match_descriptors_rejects_mismatched_slice_lengths_without_panicking() {
+    let kp = Keypoint {
+        x: 10.0,
+        y: 20.0,
+        scale: 1.0,
+        angle: 0.0,
+        response: 1.0,
+        octave: 0,
+    };
+    let d0 = Descriptor { words: [0; 4] };
+    let d1 = Descriptor { words: [1; 4] };
+    let d2 = Descriptor { words: [2; 4] };
+
+    assert!(matches!(
+        match_descriptors(&[], &[d0], &[], &[d1, d2], 0.78, 64),
+        Err(MatchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        match_descriptors(&[kp], &[d0], &[], &[d1, d2], 0.78, 64),
+        Err(MatchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        match_descriptors(&[], &[d0], &[kp, kp], &[d1, d2], 0.78, 64),
+        Err(MatchError::InvalidConfig(_))
+    ));
+    let matches = match_descriptors(&[kp], &[d0], &[kp, kp], &[d1, d2], 0.78, 64).unwrap();
+    assert!(matches.len() <= 1);
+}
+
+#[test]
+fn homography_is_projectively_scale_invariant_for_transform_inverse_and_warp() {
+    let img: Vec<u8> = (0u8..16).collect();
+    let expected_identity_warp =
+        warp_perspective_gray8(&img, 4, 4, 4, 4, &Homography::identity(), 0).unwrap();
+
+    for k in [1e-13f64, -1e-13, 1e-100, 1e+100] {
+        let scaled_id = Homography::from_array([k, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, k]);
+        let (px, py) = scaled_id
+            .transform_point(1.5, 2.5)
+            .expect("scaled identity transforms point");
+        assert!((px - 1.5).abs() < 1e-12 && (py - 2.5).abs() < 1e-12);
+
+        let inv = scaled_id.inverse().expect("scaled identity is invertible");
+        let (ix, iy) = inv
+            .transform_point(1.5, 2.5)
+            .expect("inverse of scaled identity transforms point");
+        assert!((ix - 1.5).abs() < 1e-12 && (iy - 2.5).abs() < 1e-12);
+
+        let warped = warp_perspective_gray8(&img, 4, 4, 4, 4, &scaled_id, 0)
+            .expect("warp accepts scaled identity");
+        assert_eq!(warped, expected_identity_warp);
+    }
+
+    for k in [1e-13f64, -1e-20, 1e+20] {
+        let scaled_t = Homography::from_array([k, 0.0, 5.0 * k, 0.0, k, -3.0 * k, 0.0, 0.0, k]);
+        let (tx, ty) = scaled_t
+            .transform_point(10.0, 20.0)
+            .expect("scaled translation transforms point");
+        assert!((tx - 15.0).abs() < 1e-10 && (ty - 17.0).abs() < 1e-10);
+
+        let inv = scaled_t
+            .inverse()
+            .expect("scaled translation is invertible");
+        let (bx, by) = inv
+            .transform_point(tx, ty)
+            .expect("inverse recovers original point");
+        assert!((bx - 10.0).abs() < 1e-10 && (by - 20.0).abs() < 1e-10);
+    }
+
+    let zero = Homography::from_array([0.0; 9]);
+    assert!(zero.transform_point(1.0, 1.0).is_none());
+    assert!(zero.inverse().is_none());
+    let rank1 = Homography::from_array([1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 6.0, 9.0]);
+    assert!(rank1.inverse().is_none());
+}
+
+#[test]
+fn align_config_rejects_oversized_and_overflowing_grid_dimensions() {
+    let huge = usize::MAX / 2;
+    let oversized_overflow = AlignConfig {
+        grid_cols: huge,
+        grid_rows: huge,
+        ..AlignConfig::default()
+    };
+    assert!(matches!(
+        oversized_overflow.validate(),
+        Err(MatchError::InvalidConfig(_))
+    ));
+
+    let just_over = AlignConfig {
+        grid_cols: MAX_GRID_DIMENSION + 1,
+        grid_rows: 8,
+        ..AlignConfig::default()
+    };
+    assert!(matches!(
+        just_over.validate(),
+        Err(MatchError::InvalidConfig(_))
+    ));
+
+    let at_limit = AlignConfig {
+        grid_cols: MAX_GRID_DIMENSION,
+        grid_rows: MAX_GRID_DIMENSION,
+        ..AlignConfig::default()
+    };
+    assert!(at_limit.validate().is_ok());
+
+    let blank = vec![128u8; 64 * 64];
+    assert!(matches!(
+        align_gray8(&blank, 64, 64, &blank, 64, 64, 0, &oversized_overflow),
+        Err(MatchError::InvalidConfig(_))
+    ));
 }

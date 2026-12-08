@@ -4,7 +4,7 @@ use image::GrayImage;
 use imageproc::corners::corners_fast9;
 
 use crate::pyramid::{PyramidLevel, build_pyramid};
-use crate::{AlignConfig, Descriptor, Keypoint};
+use crate::{AlignConfig, Descriptor, Keypoint, MAX_GRID_DIMENSION};
 
 /// Minimum distance in pixels from level edges so orientation (radius 15) and rotated rBRIEF
 /// (radius <= 17 + bilinear neighborhood) always stay strictly inside bounds.
@@ -227,14 +227,16 @@ fn extract_level_features(
 
     // Spatial grid bucketing with round-robin selection across active cells so corners
     // spread evenly across text columns even when margins are blank.
-    let grid_cols = config.grid_cols.max(1);
-    let grid_rows = config.grid_rows.max(1);
-    let cell_count = grid_cols * grid_rows;
+    let grid_cols = config.grid_cols.clamp(1, MAX_GRID_DIMENSION);
+    let grid_rows = config.grid_rows.clamp(1, MAX_GRID_DIMENSION);
+    let cell_count = grid_cols.saturating_mul(grid_rows).max(1);
     let mut cells: Vec<Vec<Candidate>> = vec![Vec::new(); cell_count];
 
     for cand in candidates {
-        let gx = (((cand.x as usize) * grid_cols) / wu).min(grid_cols - 1);
-        let gy = (((cand.y as usize) * grid_rows) / hu).min(grid_rows - 1);
+        let gx = ((u64::from(cand.x) * (grid_cols as u64)) / u64::from(w))
+            .min((grid_cols - 1) as u64) as usize;
+        let gy = ((u64::from(cand.y) * (grid_rows as u64)) / u64::from(h))
+            .min((grid_rows - 1) as u64) as usize;
         cells[gy * grid_cols + gx].push(cand);
     }
 

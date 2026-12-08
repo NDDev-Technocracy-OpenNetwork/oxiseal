@@ -63,6 +63,8 @@ pub use warp::{warp_perspective_gray8, warp_perspective_rgb8, warp_perspective_r
 
 /// Default deterministic RANSAC PRNG seed (`"OXIMATCH"` in ASCII).
 pub const DEFAULT_SEED: u64 = 0x4f58_494d_4154_4348;
+/// Maximum allowed horizontal or vertical spatial grid bucket count per pyramid level.
+pub const MAX_GRID_DIMENSION: usize = 64;
 
 /// Errors returned by keypoint alignment, homography estimation, and perspective warping.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -181,8 +183,15 @@ impl AlignConfig {
                 "max_working_dimension must be >= 64 when set",
             ));
         }
-        if self.grid_cols == 0 || self.grid_rows == 0 {
-            return Err(MatchError::InvalidConfig("grid dimensions must be >= 1"));
+        if self.grid_cols == 0
+            || self.grid_rows == 0
+            || self.grid_cols > MAX_GRID_DIMENSION
+            || self.grid_rows > MAX_GRID_DIMENSION
+            || self.grid_cols.checked_mul(self.grid_rows).is_none()
+        {
+            return Err(MatchError::InvalidConfig(
+                "grid_cols and grid_rows must each be in 1..=64",
+            ));
         }
         if !self.lowe_ratio.is_finite() || self.lowe_ratio <= 0.0 || self.lowe_ratio > 1.0 {
             return Err(MatchError::InvalidConfig(
@@ -321,17 +330,51 @@ impl Homography {
         ]
     }
 
+    /// Returns the maximum absolute entry and unit-max-abs normalized matrix entries, or `None`
+    /// if any entry is non-finite or the matrix is identically zero.
+    #[inline]
+    pub(crate) fn normalized_entries(&self) -> Option<(f64, [f64; 9])> {
+        let mut scale = 0.0f64;
+        for &v in &self.m {
+            if !v.is_finite() {
+                return None;
+            }
+            scale = scale.max(v.abs());
+        }
+        if scale == 0.0 {
+            return None;
+        }
+        let n = [
+            self.m[0] / scale,
+            self.m[1] / scale,
+            self.m[2] / scale,
+            self.m[3] / scale,
+            self.m[4] / scale,
+            self.m[5] / scale,
+            self.m[6] / scale,
+            self.m[7] / scale,
+            self.m[8] / scale,
+        ];
+        Some((scale, n))
+    }
+
     /// Projects a 2D point `(x, y)` through this homography, returning `None` if the
-    /// projective denominator is near zero or non-finite.
+    /// matrix is zero/non-finite or the projective denominator vanishes relative to the
+    /// normalized matrix scale.
     #[inline]
     #[must_use]
     pub fn transform_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        let w = self.m[6] * x + self.m[7] * y + self.m[8];
-        if !w.is_finite() || w.abs() < 1e-12 {
+        if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let u = (self.m[0] * x + self.m[1] * y + self.m[2]) / w;
-        let v = (self.m[3] * x + self.m[4] * y + self.m[5]) / w;
+        let (_, n) = self.normalized_entries()?;
+        let w = n[6] * x + n[7] * y + n[8];
+        let w_scale = (n[6].abs() * x.abs() + n[7].abs() * y.abs() + n[8].abs()).max(1e-15);
+        if !w.is_finite() || w.abs() < 1e-12 * w_scale {
+            return None;
+        }
+        let u = (n[0] * x + n[1] * y + n[2]) / w;
+        let v = (n[3] * x + n[4] * y + n[5]) / w;
         (u.is_finite() && v.is_finite()).then_some((u, v))
     }
 
@@ -343,27 +386,52 @@ impl Homography {
             + m[2] * (m[3] * m[7] - m[4] * m[6])
     }
 
-    /// Computes the exact matrix inverse, returning `None` if the matrix is singular.
+    /// Computes a scale-invariant projective inverse, returning `None` if the matrix is
+    /// zero, non-finite, or singular.
+    ///
+    /// Singularity is tested after normalizing by the maximum absolute entry so `k * H`
+    /// behaves identically to `H` for any finite nonzero scalar `k`. When `1 / k` stays
+    /// finite in `f64`, the returned matrix is also the exact algebraic inverse `H^-1`;
+    /// at extreme subnormal scales it returns the unit-normalized projective inverse.
     #[must_use]
     pub fn inverse(&self) -> Option<Self> {
-        let m = &self.m;
-        let det = self.determinant();
-        if !det.is_finite() || det.abs() < 1e-15 {
+        let (scale, n) = self.normalized_entries()?;
+        let det_n = n[0] * (n[4] * n[8] - n[5] * n[7]) - n[1] * (n[3] * n[8] - n[5] * n[6])
+            + n[2] * (n[3] * n[7] - n[4] * n[6]);
+        if !det_n.is_finite() || det_n.abs() < 1e-15 {
             return None;
         }
-        let inv_det = 1.0 / det;
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) * inv_det,
-            (m[2] * m[7] - m[1] * m[8]) * inv_det,
-            (m[1] * m[5] - m[2] * m[4]) * inv_det,
-            (m[5] * m[6] - m[3] * m[8]) * inv_det,
-            (m[0] * m[8] - m[2] * m[6]) * inv_det,
-            (m[2] * m[3] - m[0] * m[5]) * inv_det,
-            (m[3] * m[7] - m[4] * m[6]) * inv_det,
-            (m[1] * m[6] - m[0] * m[7]) * inv_det,
-            (m[0] * m[4] - m[1] * m[3]) * inv_det,
+        let inv_det = 1.0 / det_n;
+        let inv_n = [
+            (n[4] * n[8] - n[5] * n[7]) * inv_det,
+            (n[2] * n[7] - n[1] * n[8]) * inv_det,
+            (n[1] * n[5] - n[2] * n[4]) * inv_det,
+            (n[5] * n[6] - n[3] * n[8]) * inv_det,
+            (n[0] * n[8] - n[2] * n[6]) * inv_det,
+            (n[2] * n[3] - n[0] * n[5]) * inv_det,
+            (n[3] * n[7] - n[4] * n[6]) * inv_det,
+            (n[1] * n[6] - n[0] * n[7]) * inv_det,
+            (n[0] * n[4] - n[1] * n[3]) * inv_det,
         ];
-        inv.iter().all(|v| v.is_finite()).then_some(Self { m: inv })
+        if !inv_n.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let exact = [
+            inv_n[0] / scale,
+            inv_n[1] / scale,
+            inv_n[2] / scale,
+            inv_n[3] / scale,
+            inv_n[4] / scale,
+            inv_n[5] / scale,
+            inv_n[6] / scale,
+            inv_n[7] / scale,
+            inv_n[8] / scale,
+        ];
+        if exact.iter().all(|v| v.is_finite()) {
+            Some(Self { m: exact })
+        } else {
+            Some(Self { m: inv_n })
+        }
     }
 
     /// Matrix multiplication `self * rhs` (applying `rhs` first, then `self`).
@@ -438,7 +506,11 @@ pub fn detect_and_describe_gray8(
 
 /// Matches query and reference binary descriptors using Hamming distance, spatially-aware
 /// Lowe's ratio test, and mutual nearest-neighbor consistency.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`MatchError::InvalidConfig`] if keypoint and descriptor slice lengths differ,
+/// `lowe_ratio` is outside `(0.0, 1.0]`, or `max_hamming_distance` is outside `1..=256`.
 pub fn match_descriptors(
     query_keypoints: &[Keypoint],
     query_descriptors: &[Descriptor],
@@ -446,15 +518,35 @@ pub fn match_descriptors(
     reference_descriptors: &[Descriptor],
     lowe_ratio: f64,
     max_hamming_distance: u32,
-) -> Vec<FeatureMatch> {
-    matching::match_binary_descriptors(
+) -> Result<Vec<FeatureMatch>, MatchError> {
+    if query_keypoints.len() != query_descriptors.len() {
+        return Err(MatchError::InvalidConfig(
+            "query_keypoints and query_descriptors must have equal length",
+        ));
+    }
+    if reference_keypoints.len() != reference_descriptors.len() {
+        return Err(MatchError::InvalidConfig(
+            "reference_keypoints and reference_descriptors must have equal length",
+        ));
+    }
+    if !lowe_ratio.is_finite() || lowe_ratio <= 0.0 || lowe_ratio > 1.0 {
+        return Err(MatchError::InvalidConfig(
+            "lowe_ratio must be in (0.0, 1.0]",
+        ));
+    }
+    if max_hamming_distance == 0 || max_hamming_distance > 256 {
+        return Err(MatchError::InvalidConfig(
+            "max_hamming_distance must be in 1..=256",
+        ));
+    }
+    Ok(matching::match_binary_descriptors(
         query_keypoints,
         query_descriptors,
         reference_keypoints,
         reference_descriptors,
         lowe_ratio,
         max_hamming_distance,
-    )
+    ))
 }
 
 /// Estimates a verified query-to-reference homography from two packed 8-bit grayscale images

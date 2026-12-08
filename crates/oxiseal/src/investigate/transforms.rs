@@ -10,8 +10,14 @@ use crate::pixel::{ImageView, PixelBuffer, PixelFormat};
 pub enum DisplayTransform {
     /// Identity pass-through without color or tonal modification.
     Original,
-    /// Hue- and chroma-preserving lightness inversion in OKLab (`L' = 1.0 - L`) with
-    /// hue-preserving chroma scaling back into the sRGB gamut.
+    /// Hue- and chroma-preserving night-mode lightness inversion in OKLab using
+    /// sRGB-encoded luminance (`L_srgb = linear_to_srgb(L^3)`,
+    /// `L' = srgb_to_linear(1.0 - L_srgb)^(1/3)`), preserving OKLab `(a, b)` hue and
+    /// chroma with constant-hue gamut scaling back into sRGB.
+    ///
+    /// Inverting in sRGB-encoded luminance keeps the transform involutive across all
+    /// `0..=255` levels (avoiding 8-bit highlight collapse for `238..=255`) while also
+    /// recovering external raw OKLab `L' = 1.0 - L` dark-mode captures at high NCC.
     HuePreservingNightInverse,
     /// Naive per-channel RGB inversion (`255 - c`), preserving alpha when present.
     RgbInvert,
@@ -117,12 +123,18 @@ fn in_unit_gamut(r: f64, g: f64, b: f64) -> bool {
     (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
 }
 
-/// Applies exact OKLab hue- and chroma-preserving lightness inversion (`L' = 1.0 - L`) to a
+/// Applies involutive OKLab hue- and chroma-preserving night-mode lightness inversion to a
 /// single sRGB pixel.
 ///
-/// If the inverted lightness pushes a highly saturated chroma slightly outside the sRGB gamut,
-/// chroma is scaled along the constant-hue ray `(L', t*a, t*b)` back onto the sRGB boundary
-/// without shifting hue.
+/// Converts sRGB to OKLab `(L, a, b)`, inverts sRGB-encoded achromatic luminance
+/// (`L_srgb = linear_to_srgb(L^3)`, `L' = srgb_to_linear(1.0 - L_srgb)^(1/3)`), and converts
+/// `(L', a, b)` back to sRGB. Inverting in sRGB-encoded luminance avoids 8-bit highlight crush
+/// (`238..=255 -> 0`) so applying the transform twice recovers neutral tones exactly and
+/// in-gamut document colors within `<= 2` levels.
+///
+/// If the inverted lightness pushes a highly saturated chroma outside the sRGB gamut, chroma
+/// is scaled along the constant-hue ray `(L', t*a, t*b)` back onto the sRGB boundary without
+/// shifting hue.
 #[must_use]
 pub fn oklab_night_invert_rgb(rgb: [u8; 3]) -> [u8; 3] {
     let lut = srgb_to_linear_lut();

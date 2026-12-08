@@ -431,3 +431,118 @@ fn cli_fingerprint_align_and_vectors_verify() {
     assert!(vec_stdout.contains("fixture_container=ok"));
     assert!(vec_stdout.contains("fixture_lease=ok"));
 }
+
+#[test]
+fn cli_exit_codes_truncated_fixture_header_only_inspect_and_validation_regressions() {
+    let dir = TempDir::new("round1-regressions");
+
+    // P1-4: Unknown flag must exit 1 (never 2, which is reserved for expired leases).
+    let unknown = oxiseal_bin().arg("--definitely-unknown").output().unwrap();
+    assert_eq!(
+        unknown.status.code(),
+        Some(1),
+        "unknown flag must return exit 1, got {:?}",
+        unknown.status.code()
+    );
+    assert!(!String::from_utf8_lossy(&unknown.stderr).contains("panicked at"));
+
+    // P1-4: --help returns exit 0.
+    let help = oxiseal_bin().arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+
+    // P1-5: container inspect reads only the bounded header (works even on a header-only slice).
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let container_fixture_text =
+        fs::read_to_string(manifest_dir.join("tests/fixtures/container-golden-vectors.json"))
+            .unwrap();
+    let mut container_json: serde_json::Value =
+        serde_json::from_str(&container_fixture_text).unwrap();
+    let header_hex = container_json["header_hex"].as_str().unwrap().to_string();
+    let header_only_bytes = hex::decode(&header_hex).unwrap();
+    let header_only_path = dir.join("header_only.oxis");
+    fs::write(&header_only_path, &header_only_bytes).unwrap();
+
+    let inspect_hdr = oxiseal_bin()
+        .args(["container", "inspect", header_only_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        inspect_hdr.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inspect_hdr.stderr)
+    );
+    assert!(
+        String::from_utf8(inspect_hdr.stdout)
+            .unwrap()
+            .contains("page_count=3")
+    );
+
+    // P2-2: Non-ASCII 4-byte magic is rejected cleanly with exit 1.
+    let non_ascii_magic = oxiseal_bin()
+        .args([
+            "container",
+            "inspect",
+            header_only_path.to_str().unwrap(),
+            "--magic",
+            "\u{00e9}\u{00e9}",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(non_ascii_magic.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&non_ascii_magic.stderr).contains("panicked at"));
+
+    // P1-1: Truncated header-only container fixture must exit 1 with zero panic.
+    container_json["container_hex"] = serde_json::Value::String(header_hex);
+    let truncated_fixture = dir.join("truncated_container_fixture.json");
+    fs::write(
+        &truncated_fixture,
+        serde_json::to_string_pretty(&container_json).unwrap(),
+    )
+    .unwrap();
+    let trunc_out = oxiseal_bin()
+        .args([
+            "vectors",
+            "verify",
+            "--container",
+            truncated_fixture.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trunc_out.status.code(), Some(1));
+    let trunc_stderr = String::from_utf8_lossy(&trunc_out.stderr);
+    assert!(
+        !trunc_stderr.contains("panicked at"),
+        "truncated fixture must not panic: {trunc_stderr}"
+    );
+    assert!(
+        trunc_stderr.contains("out of bounds"),
+        "expected structured bounds error, got: {trunc_stderr}"
+    );
+
+    // P2-1: Lease fixture page_number > u32::MAX must be rejected cleanly with exit 1.
+    let lease_fixture_text =
+        fs::read_to_string(manifest_dir.join("tests/fixtures/lease-golden-vectors.json")).unwrap();
+    let mut lease_json: serde_json::Value = serde_json::from_str(&lease_fixture_text).unwrap();
+    lease_json["pages"][0]["page_number"] = serde_json::json!(u64::from(u32::MAX) + 1);
+    let bad_lease_fixture = dir.join("overflow_lease_fixture.json");
+    fs::write(
+        &bad_lease_fixture,
+        serde_json::to_string_pretty(&lease_json).unwrap(),
+    )
+    .unwrap();
+    let bad_lease_out = oxiseal_bin()
+        .args([
+            "vectors",
+            "verify",
+            "--lease",
+            bad_lease_fixture.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_lease_out.status.code(), Some(1));
+    let bad_lease_stderr = String::from_utf8_lossy(&bad_lease_out.stderr);
+    assert!(
+        bad_lease_stderr.contains("exceeds u32::MAX"),
+        "expected u32 overflow error, got: {bad_lease_stderr}"
+    );
+}

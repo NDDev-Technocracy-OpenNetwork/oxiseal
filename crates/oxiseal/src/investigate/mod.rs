@@ -131,6 +131,13 @@ impl InvestigationConfig {
                 "transforms list must not be empty",
             ));
         }
+        for (i, tf) in self.transforms.iter().enumerate() {
+            if self.transforms[i + 1..].contains(tf) {
+                return Err(InvestigateError::InvalidConfig(
+                    "transforms list must not contain duplicate entries",
+                ));
+            }
+        }
         if !self.min_content_ncc.is_finite()
             || self.min_content_ncc <= 0.0
             || self.min_content_ncc > 1.0
@@ -253,8 +260,14 @@ impl InvestigationPipeline {
     /// Runs display-transform normalization, geometric alignment, fingerprint content
     /// verification, and gated payload extraction against `reference`.
     ///
-    /// If `reference_fp` is supplied, its profile must match `config.fingerprint_profile`;
-    /// otherwise the reference fingerprint is computed once from `reference`.
+    /// If `reference_fp` is supplied, its profile must match `config.fingerprint_profile` and
+    /// the caller is responsible for ensuring it corresponds to `reference`; otherwise the
+    /// reference fingerprint is computed once from `reference`.
+    ///
+    /// Mixed pixel formats (`Gray8`, `Rgb8`, `Rgba8`) between `suspect` and `reference` are
+    /// supported: geometric alignment runs on Rec.709 grayscale planes, and the aligned image
+    /// passed to [`PayloadExtractor::extract`] preserves `suspect`'s [`PixelFormat`] (including
+    /// its alpha channel when `Rgba8`).
     ///
     /// # Errors
     ///

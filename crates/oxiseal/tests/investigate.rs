@@ -316,7 +316,7 @@ fn recovers_hue_preserving_night_inverted_and_rotated_page_with_high_ncc() {
     let ref_fp =
         PageFingerprint::compute(reference.as_view(), FingerprintProfile::standard()).unwrap();
 
-    // Simulate reader OKLab hue-preserving dark mode + 9-degree phone capture rotation.
+    // Simulate involutive OKLab sRGB-luminance night mode + 9-degree capture rotation.
     let night = apply_display_transform(
         &reference.as_image_view(),
         DisplayTransform::HuePreservingNightInverse,
@@ -614,4 +614,64 @@ fn recovers_external_pure_oklab_lightness_inverted_page_with_high_ncc() {
         }
         other => panic!("expected ContentMatchedNoPayload, got {other:?}"),
     }
+}
+
+#[test]
+fn rejects_duplicate_transforms_and_preserves_suspect_format_on_mixed_inputs() {
+    let dup_cfg = InvestigationConfig {
+        transforms: vec![
+            DisplayTransform::Original,
+            DisplayTransform::HuePreservingNightInverse,
+            DisplayTransform::Original,
+        ],
+        ..InvestigationConfig::default()
+    };
+    assert!(matches!(
+        InvestigationPipeline::new(dup_cfg),
+        Err(InvestigateError::InvalidConfig(_))
+    ));
+
+    // Verify mixed-format investigation (Rgb8 suspect vs Gray8 reference) passes Rgb8
+    // to PayloadExtractor while succeeding with high NCC.
+    let (w, h) = (320u32, 400u32);
+    let suspect_rgb = synthetic_color_page(w, h, 0x9001);
+    let gray_bytes = oximatch::rgb8_to_gray8(suspect_rgb.bytes(), w, h);
+    let reference_gray = Gray8Image::from_vec(w, h, gray_bytes).unwrap();
+
+    struct FormatCheckExtractor {
+        seen_rgb8: AtomicUsize,
+    }
+    impl PayloadExtractor for FormatCheckExtractor {
+        fn extract(&self, image: &ImageView<'_>) -> Option<ExtractedPayload> {
+            assert_eq!(image.format(), oxiseal::pixel::PixelFormat::Rgb8);
+            self.seen_rgb8.fetch_add(1, Ordering::SeqCst);
+            Some(ExtractedPayload {
+                payload: 42,
+                schema: 1,
+                corrected_bits: 0,
+            })
+        }
+    }
+
+    let extractor = FormatCheckExtractor {
+        seen_rgb8: AtomicUsize::new(0),
+    };
+    let pipeline = InvestigationPipeline::new(InvestigationConfig {
+        transforms: vec![DisplayTransform::Original],
+        ..InvestigationConfig::default()
+    })
+    .unwrap();
+    let report = pipeline
+        .investigate(
+            &suspect_rgb.as_image_view(),
+            &reference_gray.as_image_view(),
+            None,
+            &extractor,
+        )
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        InvestigationOutcome::Matched { payload: 42, .. }
+    ));
+    assert_eq!(extractor.seen_rgb8.load(Ordering::SeqCst), 1);
 }

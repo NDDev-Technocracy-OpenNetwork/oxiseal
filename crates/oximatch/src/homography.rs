@@ -674,11 +674,12 @@ fn homography_is_sane(
     query_h: u32,
     inliers: Option<&[PointPair]>,
 ) -> bool {
-    let m = h.as_array();
-    if !m.iter().all(|v| v.is_finite()) {
+    let Some((_, m)) = h.normalized_entries() else {
         return false;
-    }
-    if h.determinant().abs() < 1e-12 || h.inverse().is_none() {
+    };
+    let det_n = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if !det_n.is_finite() || det_n.abs() < 1e-12 || h.inverse().is_none() {
         return false;
     }
 

@@ -52,7 +52,9 @@ fn warp_perspective_interleaved<const C: usize>(
     let inv = homography_query_to_ref
         .inverse()
         .ok_or(MatchError::DegenerateHomography)?;
-    let m = inv.as_array();
+    let (_, m) = inv
+        .normalized_entries()
+        .ok_or(MatchError::DegenerateHomography)?;
 
     let sw = src_w as usize;
     let sh = src_h as usize;

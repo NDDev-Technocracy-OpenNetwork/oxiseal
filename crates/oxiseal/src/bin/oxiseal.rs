@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oxibch::{Bch5Codec, DEFAULT_SCHEMA, MAX_PAYLOAD_61, bits_to_string, parse_bitstring};
 use oxiseal::container::{
-    ContainerHeader, ContainerProfile, ContainerWriter, ExpectedContainer, Key256, NONCE_LEN,
-    Sha256Digest, open_record, seal_record_with_nonce, unwrap_key, wrap_key_with_nonce,
+    ContainerHeader, ContainerProfile, ContainerWriter, ExpectedContainer, Key256, MAX_PREFIX_LEN,
+    NONCE_LEN, PageEntry, Sha256Digest, open_record, seal_record_with_nonce, unwrap_key,
+    wrap_key_with_nonce,
 };
 use oxiseal::fingerprint::{FingerprintProfile, PageFingerprint, ResizeFilter};
 use oxiseal::investigate::{DisplayTransform, apply_display_transform};
@@ -29,13 +32,34 @@ const EXIT_OK: u8 = 0;
 const EXIT_ERROR: u8 = 1;
 const EXIT_EXPIRED: u8 = 2;
 
+/// Maximum container header size read by `container inspect` (16 MiB).
+const MAX_CONTAINER_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum offline lease file size read by `lease verify` (256 MiB).
+const MAX_LEASE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum JSON vector fixture file size read by `vectors verify` (16 MiB).
+const MAX_JSON_FIXTURE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum encoded image file size read by `fingerprint` and `align` (64 MiB).
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum image width or height in pixels accepted by `fingerprint` and `align`.
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Maximum pixel count (`width * height`) accepted by `fingerprint` and `align` (64 MP).
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// Maximum decoder allocation budget passed to `image::Limits` (256 MiB).
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Pure-Rust copyright protection, encrypted container, offline lease, perceptual
 /// fingerprint, and geometric alignment CLI.
 ///
 /// Exit codes:
-/// - `0`: success (or lease valid)
-/// - `1`: invalid arguments, I/O error, or verification failure
-/// - `2`: lease expired (`lease check-expiry`)
+/// - `0`: success, help/version output, or valid lease
+/// - `1`: invalid arguments, input limit exceeded, I/O error, or verification failure
+/// - `2`: expired lease (`lease check-expiry` only)
+///
+/// Input limits:
+/// - `container inspect` reads only the bounded header (up to 16 MiB)
+/// - `lease verify` caps input files at 256 MiB
+/// - `vectors verify` caps JSON fixtures at 16 MiB
+/// - `fingerprint` and `align` cap encoded images at 64 MiB, `16384x16384`, and 64 MP
 #[derive(Debug, Parser)]
 #[command(name = "oxiseal", version, about)]
 struct Cli {
@@ -107,7 +131,7 @@ enum BchAction {
 enum ContainerAction {
     /// Parse and print header metadata and HTTP Range page table from a container file.
     Inspect {
-        /// Path to the container file.
+        /// Path to the container file (only the bounded header is read).
         path: PathBuf,
         /// Expected 4-byte ASCII magic (default `OXIS`).
         #[arg(long, default_value = "OXIS")]
@@ -330,7 +354,17 @@ impl Subscriber for StderrSubscriber {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let is_info = matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            );
+            let _ = err.print();
+            return ExitCode::from(if is_info { EXIT_OK } else { EXIT_ERROR });
+        }
+    };
     let _ = tracing::subscriber::set_global_default(StderrSubscriber::new(cli.verbose));
 
     match dispatch(cli.command) {
@@ -375,13 +409,97 @@ fn parse_u64_payload(raw: &str) -> Result<u64, String> {
 
 fn parse_magic(raw: &str) -> Result<[u8; 4], String> {
     let bytes = raw.as_bytes();
-    if bytes.len() != 4 {
+    if !raw.is_ascii() || bytes.len() != 4 {
         return Err(format!(
-            "magic must be exactly 4 ASCII bytes, got {} bytes",
-            bytes.len()
+            "magic must be exactly 4 ASCII characters, got {raw:?}"
         ));
     }
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open {label} '{}': {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_container_header_bounded(
+    path: &Path,
+    profile: &ContainerProfile,
+) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("failed to open container '{}': {e}", path.display()))?;
+    let mut prefix = Vec::with_capacity(MAX_PREFIX_LEN);
+    (&mut file)
+        .take(MAX_PREFIX_LEN as u64)
+        .read_to_end(&mut prefix)
+        .map_err(|e| format!("failed to read container prefix '{}': {e}", path.display()))?;
+
+    let header_len_u64 =
+        ContainerHeader::len_from_prefix(profile, &prefix).map_err(|e| e.to_string())?;
+    if header_len_u64 > MAX_CONTAINER_HEADER_BYTES {
+        return Err(format!(
+            "container header in '{}' exceeds maximum allowed size ({header_len_u64} > {MAX_CONTAINER_HEADER_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let header_len =
+        usize::try_from(header_len_u64).map_err(|_| "container header length overflows usize")?;
+
+    if header_len <= prefix.len() {
+        prefix.truncate(header_len);
+        return Ok(prefix);
+    }
+
+    let remaining = header_len - prefix.len();
+    let old_len = prefix.len();
+    prefix.resize(header_len, 0);
+    file.read_exact(&mut prefix[old_len..])
+        .map_err(|e| format!("failed to read container header '{}': {e}", path.display()))?;
+    if remaining != header_len - old_len {
+        return Err("truncated container header".to_string());
+    }
+    Ok(prefix)
+}
+
+fn checked_container_record(
+    container: &[u8],
+    entry: PageEntry,
+    page_index: u32,
+) -> Result<&[u8], String> {
+    let range = entry.range();
+    let start = usize::try_from(range.start)
+        .map_err(|_| format!("container page {page_index} start offset overflows usize"))?;
+    let end = usize::try_from(range.end)
+        .map_err(|_| format!("container page {page_index} end offset overflows usize"))?;
+    let expected_len = usize::try_from(entry.length())
+        .map_err(|_| format!("container page {page_index} length overflows usize"))?;
+    if start > end || end > container.len() || end - start != expected_len {
+        return Err(format!(
+            "container page {page_index} range {start}..{end} out of bounds for {}-byte container (expected length {expected_len})",
+            container.len()
+        ));
+    }
+    Ok(&container[start..end])
 }
 
 fn run_bch(action: BchAction) -> Result<u8, String> {
@@ -438,9 +556,9 @@ fn run_container(action: ContainerAction) -> Result<u8, String> {
                 ..ContainerProfile::default()
             };
 
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed to read container '{}': {e}", path.display()))?;
-            let header = ContainerHeader::parse(&profile, &bytes).map_err(|e| e.to_string())?;
+            let header_bytes = read_container_header_bounded(&path, &profile)?;
+            let header =
+                ContainerHeader::parse(&profile, &header_bytes).map_err(|e| e.to_string())?;
 
             tracing::info!(
                 pages = header.pages.len(),
@@ -489,8 +607,7 @@ fn run_lease(action: LeaseAction) -> Result<u8, String> {
                 magic: magic_bytes,
                 version,
             };
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed to read lease '{}': {e}", path.display()))?;
+            let bytes = read_file_bounded(&path, MAX_LEASE_FILE_BYTES, "lease")?;
             let lease = LeaseContainer::<Value>::parse_and_verify(profile, &verifying_key, &bytes)
                 .map_err(|e| e.to_string())?;
 
@@ -571,11 +688,44 @@ fn make_fingerprint_profile(prefilter: bool, filter: CliFilter) -> FingerprintPr
 }
 
 fn load_rgb8_image(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
-    let dyn_img = image::open(path)
+    let encoded = read_file_bounded(path, MAX_IMAGE_FILE_BYTES, "image")?;
+
+    let mut dim_reader = image::ImageReader::new(Cursor::new(&encoded))
+        .with_guessed_format()
+        .map_err(|e| format!("failed to probe image '{}': {e}", path.display()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    dim_reader.limits(limits.clone());
+
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("failed to read image dimensions '{}': {e}", path.display()))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "image '{}' dimensions {w}x{h} exceed limit {MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION}",
+            path.display()
+        ));
+    }
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "image '{}' pixel count {pixels} exceeds limit {MAX_IMAGE_PIXELS}",
+            path.display()
+        ));
+    }
+
+    let mut decode_reader = image::ImageReader::new(Cursor::new(&encoded))
+        .with_guessed_format()
+        .map_err(|e| format!("failed to probe image '{}': {e}", path.display()))?;
+    decode_reader.limits(limits);
+    let dyn_img = decode_reader
+        .decode()
         .map_err(|e| format!("failed to decode image '{}': {e}", path.display()))?;
     let rgb = dyn_img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    Ok((rgb.into_raw(), w, h))
+    let (dw, dh) = rgb.dimensions();
+    Ok((rgb.into_raw(), dw, dh))
 }
 
 fn run_fingerprint(action: FingerprintAction) -> Result<u8, String> {
@@ -621,10 +771,9 @@ fn run_fingerprint(action: FingerprintAction) -> Result<u8, String> {
                     PageFingerprint::compute(rv, profile).map_err(|e| e.to_string())?,
                 )
             } else {
-                let lb = fs::read(&left)
-                    .map_err(|e| format!("failed to read '{}': {e}", left.display()))?;
-                let rb = fs::read(&right)
-                    .map_err(|e| format!("failed to read '{}': {e}", right.display()))?;
+                let max_fp_bytes = profile.encoded_len() as u64;
+                let lb = read_file_bounded(&left, max_fp_bytes, "fingerprint")?;
+                let rb = read_file_bounded(&right, max_fp_bytes, "fingerprint")?;
                 (
                     PageFingerprint::from_bytes(&lb, profile).map_err(|e| e.to_string())?,
                     PageFingerprint::from_bytes(&rb, profile).map_err(|e| e.to_string())?,
@@ -742,7 +891,6 @@ fn run_vectors(action: VectorsAction) -> Result<u8, String> {
 }
 
 fn verify_builtin_vectors() -> Result<(), String> {
-    // 1. BCH-5 encode + 5-bit flip recovery + strict schema + uncorrectable rejection.
     let codec = Bch5Codec::new();
     let payload = 0x1234_5678_9abc_def0 & MAX_PAYLOAD_61;
     let mut cw = codec.encode(payload).map_err(|e| e.to_string())?;
@@ -758,7 +906,6 @@ fn verify_builtin_vectors() -> Result<(), String> {
         return Err("built-in BCH-5 fail-closed rejection vector failed".into());
     }
 
-    // 2. Container deterministic AES-256-GCM + AAD + KEK/DEK wrap/unwrap.
     let profile = ContainerProfile::default();
     let dek = Key256::from_bytes([0x5a; 32]);
     let kek = Key256::from_bytes([0x7c; 32]);
@@ -783,7 +930,7 @@ fn verify_builtin_vectors() -> Result<(), String> {
     let (bytes, _) = writer.finish().map_err(|e| e.to_string())?;
     let header = ContainerHeader::parse(&profile, &bytes).map_err(|e| e.to_string())?;
     let entry = header.page(0).map_err(|e| e.to_string())?;
-    let rec = &bytes[entry.range().start as usize..entry.range().end as usize];
+    let rec = checked_container_record(&bytes, entry, 0)?;
     let plain = header
         .open_page(&profile, &dek, &expected, 0, rec)
         .map_err(|e| e.to_string())?;
@@ -797,7 +944,6 @@ fn verify_builtin_vectors() -> Result<(), String> {
         return Err("built-in key wrap round-trip mismatch".into());
     }
 
-    // 3. Lease Ed25519 sign + verify + open_page + monotonic boundary.
     let lease_profile = LeaseProfile::default();
     let signing_key = SigningKey::from_bytes(&[0x24; 32]);
     let user = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -849,7 +995,6 @@ fn verify_builtin_vectors() -> Result<(), String> {
         return Err("built-in lease tamper check failed".into());
     }
 
-    // 4. Fingerprint self-NCC and blank fail-closed.
     let mut grad = Gray8Image::new_filled(64, 64, [0]).map_err(|e| e.to_string())?;
     for (i, px) in grad.bytes_mut().iter_mut().enumerate() {
         *px = (i & 0xff) as u8;
@@ -877,10 +1022,15 @@ fn decode_hex_field(v: &Value, field: &str) -> Result<Vec<u8>, String> {
     hex::decode(s).map_err(|e| format!("invalid hex in '{field}': {e}"))
 }
 
+fn read_json_fixture(path: &Path) -> Result<Value, String> {
+    let raw_bytes = read_file_bounded(path, MAX_JSON_FIXTURE_BYTES, "vector fixture")?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("fixture '{}' is not valid UTF-8: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))
+}
+
 fn verify_container_fixture(path: &Path) -> Result<(), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read fixture '{}': {e}", path.display()))?;
-    let json: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let json = read_json_fixture(path)?;
 
     let container = decode_hex_field(&json, "container_hex")?;
     let dek_bytes: [u8; 32] = decode_hex_field(&json, "test_dek_hex")?
@@ -904,9 +1054,11 @@ fn verify_container_fixture(path: &Path) -> Result<(), String> {
 
     let pages = json["pages"].as_array().ok_or("missing pages array")?;
     for page in pages {
-        let idx = page["page_index"].as_u64().ok_or("missing page_index")? as u32;
+        let idx_u64 = page["page_index"].as_u64().ok_or("missing page_index")?;
+        let idx = u32::try_from(idx_u64)
+            .map_err(|_| format!("container fixture page_index {idx_u64} exceeds u32::MAX"))?;
         let entry = header.page(idx).map_err(|e| e.to_string())?;
-        let record = &container[entry.range().start as usize..entry.range().end as usize];
+        let record = checked_container_record(&container, entry, idx)?;
         let pt = header
             .open_page(&profile, &dek, &expected, idx, record)
             .map_err(|e| e.to_string())?;
@@ -944,7 +1096,6 @@ fn verify_container_fixture(path: &Path) -> Result<(), String> {
         }
     }
 
-    // Re-check deterministic sealing with fixture nonce on page 0.
     if let Some(first) = pages.first() {
         let nonce: [u8; NONCE_LEN] = decode_hex_field(first, "nonce_hex")?
             .try_into()
@@ -953,7 +1104,7 @@ fn verify_container_fixture(path: &Path) -> Result<(), String> {
         let pt = decode_hex_field(first, "plaintext_hex")?;
         let sealed = seal_record_with_nonce(&dek, nonce, &aad, &pt).map_err(|e| e.to_string())?;
         let entry = header.page(0).map_err(|e| e.to_string())?;
-        let record = &container[entry.range().start as usize..entry.range().end as usize];
+        let record = checked_container_record(&container, entry, 0)?;
         if sealed != record {
             return Err("container fixture page 0 deterministic reseal mismatch".into());
         }
@@ -963,9 +1114,7 @@ fn verify_container_fixture(path: &Path) -> Result<(), String> {
 }
 
 fn verify_lease_fixture(path: &Path) -> Result<(), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read fixture '{}': {e}", path.display()))?;
-    let json: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let json = read_json_fixture(path)?;
 
     let container = decode_hex_field(&json, "container_hex")?;
     let pub_bytes: [u8; 32] = decode_hex_field(&json, "ed25519_public_hex")?
@@ -991,7 +1140,9 @@ fn verify_lease_fixture(path: &Path) -> Result<(), String> {
         .as_array()
         .ok_or("missing lease pages array")?;
     for page in pages {
-        let num = page["page_number"].as_u64().ok_or("missing page_number")? as u32;
+        let num_u64 = page["page_number"].as_u64().ok_or("missing page_number")?;
+        let num = u32::try_from(num_u64)
+            .map_err(|_| format!("lease fixture page_number {num_u64} exceeds u32::MAX"))?;
         let expected_pt = decode_hex_field(page, "plaintext_hex")?;
         let actual_pt = lease
             .open_page(num, &dek, &ctx)
@@ -1014,4 +1165,20 @@ fn verify_lease_fixture(path: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_magic_enforces_exact_four_ascii_characters() {
+        assert_eq!(parse_magic("OXIS").unwrap(), *b"OXIS");
+        assert!(parse_magic("OXI").is_err());
+        assert!(parse_magic("OXISE").is_err());
+        // Four UTF-8 bytes, but non-ASCII characters must be rejected.
+        let non_ascii = "\u{00e9}\u{00e9}";
+        assert_eq!(non_ascii.len(), 4);
+        assert!(parse_magic(non_ascii).is_err());
+    }
 }

@@ -59,5 +59,7 @@ verify: check test build
     RUSTDOCFLAGS="--cfg docsrs" cargo doc --locked --workspace --all-features --no-deps
     cargo package --locked --workspace --list
     cargo package --locked -p oxibch -p oximatch --registry crates-io --offline
+    # Transitional pre-publish packaging until oxibch 0.1.0 and oximatch 0.1.0 are published on crates.io;
+    # switch to full verified workspace packaging once leaf crates are published.
     cargo package --locked -p oxiseal --registry crates-io --no-verify --exclude-lockfile
     test -z "$(find target/package -maxdepth 1 -name '*.crate' -size +1048575c)"
