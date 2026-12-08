@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    uses: NDDev-Technocracy-OpenNetwork/nddev-ci/.github/workflows/check.yml@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+    permissions:
+      contents: read
+    with:
+      mode: public-hosted
+      setup: true
+      toolchains: rust
+      rust-components: clippy,rustfmt
+      tools: cargo-deny,cargo-nextest,cargo-shear,zizmor
+      tool-assets: .github/ci-tools.json
+
+  matrix:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    uses: NDDev-Technocracy-OpenNetwork/nddev-ci/.github/workflows/recipe.yml@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+    permissions:
+      contents: read
+    with:
+      mode: public-hosted
+      hosted-runner: ${{ matrix.os }}
+      recipe: test
+      toolchains: rust
+      rust-components: clippy,rustfmt
+      tools: cargo-nextest
